@@ -306,11 +306,6 @@ def _asor_pack_bootstrap(
     # Undo prescale. /2 undoes z+conj. One rescale.
     conj = engine.conjugate(temp1)
     restore = 1.0 / float(pre) / 2.0
-    print(
-        f"  [asor pack bts] {bts_event} pre=×{pre} "
-        f"an.delta={an.delta:.3e} bn.delta={bn.delta:.3e}",
-        flush=True,
-    )
     an = _DeltaCt(engine.mult_scalar(engine.add(temp1, conj), restore), an.delta)
     bn = _DeltaCt(
         engine.mult_scalar(engine.imult(engine.sub(conj, temp1)), restore),

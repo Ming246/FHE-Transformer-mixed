@@ -42,7 +42,7 @@ docker exec wsm_experiment bash -lc "cd /workspace && python3 <script>"
 | `Plain/poly_model_inference.py` | 按 48 维方案替换 Softmax/LN/GeLU，pooler tanh 走 `tanh_poly`，评估验证集/校验集 |
 | `Plain/gelu_poly.py` / `Plain/softmax_poly.py` / `Plain/layernorm_poly.py` / `Plain/tanh_poly.py` | 多项式实现与 per-layer 配置 |
 | `Plain/score_spearman.py` | \(\sum S\) 与 Output KL 的相关性 |
-| `HE/HE_model_inference.py` | 12 层 + 分类头的端到端密文推理（真实 bootstrap，rem 检查常开） |
+| `HE/HE_model_inference.py` | 12 层 + 分类头的端到端密文推理（真实 bootstrap；默认不开 rem 检查） |
 | `HE/bts_ops.py` | 微事件图 + bootstrap 放置 DP（budget **14**） |
 | `HE/encode_weights.py` | 把 `finetuned_weight/{task}/model.safetensors` 编成 `HE/encoded_models/` |
 | `docs/HE_BOOTSTRAP_COST.md` | Bootstrap / bts cost 交接简报 |

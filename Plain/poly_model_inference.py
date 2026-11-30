@@ -532,14 +532,51 @@ def compute_flips_pct(
     baseline_preds: np.ndarray,
     poly_preds: np.ndarray,
     labels: np.ndarray,
+    *,
+    poly_invalid: np.ndarray | None = None,
 ) -> float:
-    """错误→正确 与 正确→错误 的样本占比（百分点，0–100）。"""
+    """错误→正确 与 正确→错误 的样本占比（百分点，0–100）。
+
+    分母为传入标签长度。``poly_invalid`` 位视为 poly 预测错误（OOR→错）。
+    """
     baseline_ok = baseline_preds == labels
     poly_ok = poly_preds == labels
+    if poly_invalid is not None:
+        poly_ok = poly_ok & ~np.asarray(poly_invalid, dtype=bool)
     wrong_to_right = int((~baseline_ok & poly_ok).sum())
     right_to_wrong = int((baseline_ok & ~poly_ok).sum())
     n = len(labels)
     return 100.0 * (wrong_to_right + right_to_wrong) / n if n > 0 else 0.0
+
+
+def accuracy_full_oor_as_wrong(
+    labels: np.ndarray,
+    preds: np.ndarray,
+    invalid: np.ndarray,
+) -> float:
+    """全集准确率：OOR/异常输出计为错误，分母为 ``len(labels)``。"""
+    n = int(len(labels))
+    if n <= 0:
+        return float("nan")
+    correct = (preds == labels) & ~np.asarray(invalid, dtype=bool)
+    return float(correct.sum()) / float(n)
+
+
+def preds_oor_forced_wrong(
+    preds: np.ndarray,
+    labels: np.ndarray,
+    invalid: np.ndarray,
+) -> np.ndarray:
+    """把 OOR 样本的预测改成必错类别（用于 F1 等需显式 pred 的指标）。"""
+    out = np.asarray(preds).copy()
+    bad = np.asarray(invalid, dtype=bool)
+    if not bool(bad.any()):
+        return out
+    n_labels = int(max(int(np.max(labels)), int(np.max(preds)), 0) + 1)
+    n_labels = max(n_labels, 2)
+    idx = np.where(bad)[0]
+    out[idx] = (np.asarray(labels)[idx] + 1) % n_labels
+    return out
 
 
 def evaluate_logits_metrics(
@@ -550,8 +587,10 @@ def evaluate_logits_metrics(
     baseline_logits: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """
-    由验证集 logits 计算指标；排除输出异常（NaN/Inf）样本。
-    若提供 baseline_logits，delta 与 flips 仅在 poly 有效子集上相对 baseline 计算。
+    由验证集 logits 计算指标。
+
+    准确率 / accuracy_delta / flips / F1：OOR（NaN/Inf logits）视为错误，
+    分母为数据集样本数（不因 OOR 缩小）。loss 仍只在有限 logits 上平均。
     """
     labels_long = labels.long()
     labels_np = labels_long.numpy()
@@ -563,23 +602,22 @@ def evaluate_logits_metrics(
     n_abnormal = int(invalid.sum())
     n_used = int(valid.sum())
 
+    acc = accuracy_full_oor_as_wrong(labels_np, preds, invalid)
+    preds_f1 = preds_oor_forced_wrong(preds, labels_np, invalid)
+    if task_name == "mrpc":
+        f1 = float(f1_score(labels_np, preds_f1))
+        glue = mrpc_glue_score(acc, f1)
+    else:
+        f1 = float("nan")
+        glue = float("nan")
+
     if n_used > 0:
         valid_t = torch.from_numpy(valid)
-        acc = float(accuracy_score(labels_np[valid], preds[valid]))
         loss = float(
             per_sample_cross_entropy(logits, labels_long)[valid_t].mean().item()
         )
-        if task_name == "mrpc":
-            f1 = float(f1_score(labels_np[valid], preds[valid]))
-            glue = mrpc_glue_score(acc, f1)
-        else:
-            f1 = float("nan")
-            glue = float("nan")
     else:
-        acc = float("nan")
         loss = float("nan")
-        f1 = float("nan")
-        glue = float("nan")
 
     out: dict[str, float] = {
         "val_accuracy": acc,
@@ -593,22 +631,23 @@ def evaluate_logits_metrics(
         out["val_f1"] = f1
         out["val_glue"] = glue
 
-    if baseline_logits is not None and n_used > 0:
+    if baseline_logits is not None and n_total > 0:
         base_preds = baseline_logits.argmax(dim=-1).numpy()
-        valid_t = torch.from_numpy(valid)
-        base_acc = float(accuracy_score(labels_np[valid], base_preds[valid]))
-        base_loss = float(
-            per_sample_cross_entropy(baseline_logits, labels_long)[valid_t]
-            .mean()
-            .item()
-        )
+        base_acc = float(accuracy_score(labels_np, base_preds))
         out["accuracy_delta"] = acc - base_acc
-        out["loss_delta"] = loss - base_loss
         out["flips_pct"] = compute_flips_pct(
-            base_preds[valid], preds[valid], labels_np[valid]
+            base_preds, preds, labels_np, poly_invalid=invalid
         )
+        if n_used > 0:
+            valid_t = torch.from_numpy(valid)
+            base_loss = float(
+                per_sample_cross_entropy(baseline_logits, labels_long)[valid_t]
+                .mean()
+                .item()
+            )
+            out["loss_delta"] = loss - base_loss
         if task_name == "mrpc":
-            base_f1 = float(f1_score(labels_np[valid], base_preds[valid]))
+            base_f1 = float(f1_score(labels_np, base_preds))
             out["f1_delta"] = f1 - base_f1
             out["glue_delta"] = (
                 mrpc_glue_score(acc, f1) - mrpc_glue_score(base_acc, base_f1)

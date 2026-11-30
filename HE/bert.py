@@ -15,8 +15,9 @@ class ThorModule:
         self.devices = []
         
     def to(self, devices=[0]):
-        print(f"Memory allocated to GPU: {torch.cuda.memory_allocated(devices[0]) /1024**3} before layer allocation")
-
+        devices = list(devices)
+        if self.devices == devices:
+            return
         for key in self.keys:
             for index in np.ndindex(self.weights[key].shape):
                 if isinstance(self.weights[key][index], torch.Tensor):
@@ -614,8 +615,19 @@ def _require_assets(
         )
 
 
-def _drop_he_weight_keys(module, keys: list[str] | tuple[str, ...]) -> None:
-    """Drop finished DualRail PT tiles from CPU/CUDA to free RAM/VRAM."""
+def _drop_he_weight_keys(
+    module,
+    keys: list[str] | tuple[str, ...],
+    *,
+    flush_cache: bool = True,
+    compute_timer=None,
+) -> None:
+    """Drop finished DualRail PT tiles from CPU/CUDA to free RAM/VRAM.
+
+    ``flush_cache`` runs ``gc`` + ``empty_cache`` (OOM insurance). When a
+    ``compute_timer`` is attached, that flush is excluded from e2e compute time.
+    """
+    import contextlib
     import gc
 
     w = getattr(module, "weights", None)
@@ -642,19 +654,16 @@ def _drop_he_weight_keys(module, keys: list[str] | tuple[str, ...]) -> None:
             pass
         w[key] = None
         dropped += 1
-    if dropped:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        try:
-            used = torch.cuda.memory_allocated(0) / 1024**3
-            print(
-                f"  [mem] dropped {dropped} weight key(s) "
-                f"cuda_alloc={used:.2f} GiB",
-                flush=True,
-            )
-        except Exception:
-            pass
+    if dropped and flush_cache:
+        ctx = (
+            compute_timer.exclude()
+            if compute_timer is not None
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
 
 def _release_he_module_weights(module) -> None:
@@ -681,11 +690,15 @@ def _forward_layer(
     devices,
     bts_hook=None,
     rem_guard=None,
+    compute_timer=None,
 ):
     """One encoder layer. Bootstrap sites follow the plan.
 
-    ``rem_guard`` stops the layer when HE remaining levels disagree with the plan.
+    Att / FF ``.to(devices)`` and weight-drop ``empty_cache`` are excluded from
+    ``compute_timer`` when provided (load / flush ≠ HE compute).
     """
+    import contextlib
+
     from bootstrap import (
         plan_refresh_cts,
         plan_refresh_dualrail8,
@@ -693,6 +706,13 @@ def _forward_layer(
         refresh_dualrail8,
     )
     from nonlinear.softmax import align_join
+
+    def _excl():
+        return (
+            compute_timer.exclude()
+            if compute_timer is not None
+            else contextlib.nullcontext()
+        )
 
     def _as_object_array(seq):
         """Build object ndarray without np.asarray (Liberate CT ⇔ CUDA tensor)."""
@@ -708,23 +728,17 @@ def _forward_layer(
     def _probe(site: str, cts, *, note: str = "") -> None:
         if rem_guard is None:
             return
-        rem = _he_rem(cts)
-        extra = f" ({note})" if note else ""
-        print(
-            f"  [probe] {site}: remaining={rem}{extra}",
-            flush=True,
-        )
-        rem_guard.check_probe(site, rem)
+        rem_guard.check_probe(site, _he_rem(cts))
 
-    thor_attention.to(devices)
-    # FF DualRail PTs stay on CPU until after LN1 — halves peak VRAM vs loading both.
+    def _drop(module, keys):
+        _drop_he_weight_keys(
+            module, keys, flush_cache=True, compute_timer=compute_timer
+        )
+
+    # Att first; FF stays on CPU until after LN1 (peak VRAM). Both H2D excluded.
+    with _excl():
+        thor_attention.to(devices)
     prefix = f"L{int(layer_idx)}"
-    print(
-        f"HE forward layer_idx={layer_idx} "
-        f"bts={getattr(bts_hook, 'mode', 'none')}"
-        f"{'/mock' if getattr(engine, '_mock_bootstrap_info', None) else ''}",
-        flush=True,
-    )
 
     # Layer entry is always 8 real (L0: encrypt_embedding_real8; L1+: ln2_out).
     if x.shape != (8,):
@@ -744,11 +758,6 @@ def _forward_layer(
     # 必须在 emb-duplicate 之前：否则 unpack 会把 duplicate 写进残差。
     _qkv_ev = f"{prefix}.linear_qkv"
     if bts_hook is not None and bts_hook.should_refresh(_qkv_ev):
-        print(
-            f"  [smoke_thor_repro] linear_qkv refresh "
-            f"pack_mode={bts_hook.pack_mode(_qkv_ev)}",
-            flush=True,
-        )
         from bootstrap import unpack_cplx4_to_real8
 
         x_cplx = _as_object_array(
@@ -784,11 +793,6 @@ def _forward_layer(
     # Plan site ``linear_att_score`` before：刷 Q+K（V 旁路不动）。
     _qk_ev = f"{prefix}.linear_att_score"
     if bts_hook is not None and bts_hook.should_refresh(_qk_ev):
-        print(
-            f"  [smoke_thor_repro] Q∥K before-score refresh "
-            f"event={_qk_ev} pack_mode={bts_hook.pack_mode(_qk_ev)}",
-            flush=True,
-        )
         _qk = list(q_wo_rescale) + list(k)
         _qk = list(
             plan_refresh_cts(
@@ -823,7 +827,7 @@ def _forward_layer(
     )
     _probe("after_att_score", sftmx_in)
     # Q/K linear done — free DualRail PT tiles before Softmax peak CTs.
-    _drop_he_weight_keys(
+    _drop(
         thor_attention,
         ("query.weight", "query.bias", "key.weight", "key.bias"),
     )
@@ -835,11 +839,6 @@ def _forward_layer(
         ):
             if not bts_hook.should_refresh(_sev):
                 continue
-            print(
-                f"  [smoke_thor_repro] pre-Softmax DualRail "
-                f"event={_sev} pack_mode={bts_hook.pack_mode(_sev)}",
-                flush=True,
-            )
             from bootstrap import refresh_dualrail8
 
             sftmx_in = _as_object_array(
@@ -861,11 +860,6 @@ def _forward_layer(
     # Plan site ``linear_att_context`` before：刷 128 α（主路 inputs；V 旁路见下）。
     _ctx_ev = f"{prefix}.linear_att_context"
     if bts_hook is not None and bts_hook.should_refresh(_ctx_ev):
-        print(
-            f"  [smoke_thor_repro] linear_att_context refresh "
-            f"pack_mode={bts_hook.pack_mode(_ctx_ev)}",
-            flush=True,
-        )
         sftmx_out = _as_object_array(
             plan_refresh_cts(
                 engine,
@@ -894,25 +888,13 @@ def _forward_layer(
         v_cplx, sftmx_out_rescale, rescale=False
     )
     _probe("after_att_context", att_context)
-    _drop_he_weight_keys(
+    _drop(
         thor_attention,
         ("value.weight", "value.bias"),
     )
-    _ctx_rem = int(engine.num_levels) - int(att_context[0].level_calc)
-    print(
-        f"  [smoke_thor_repro] after_att_context rem={_ctx_rem} "
-        f"lc={att_context[0].level_calc}",
-        flush=True,
-    )
-
     # Plan site ``bridge_rot_attn_dense`` before：刷 2 context（主路 inputs）。
     _rot_ev = f"{prefix}.bridge_rot_attn_dense"
     if bts_hook is not None and bts_hook.should_refresh(_rot_ev):
-        print(
-            f"  [smoke_thor_repro] bridge_rot_attn_dense refresh "
-            f"pack_mode={bts_hook.pack_mode(_rot_ev)}",
-            flush=True,
-        )
         att_context = _as_object_array(
             plan_refresh_cts(
                 engine,
@@ -928,11 +910,6 @@ def _forward_layer(
     # Plan site ``linear_attn_dense`` before：刷 32 rot copies（主路 inputs）。
     _dense_ev = f"{prefix}.linear_attn_dense"
     if bts_hook is not None and bts_hook.should_refresh(_dense_ev):
-        print(
-            f"  [smoke_thor_repro] linear_attn_dense refresh "
-            f"pack_mode={bts_hook.pack_mode(_dense_ev)}",
-            flush=True,
-        )
         att_context_rots = _as_object_array(
             plan_refresh_cts(
                 engine,
@@ -943,17 +920,12 @@ def _forward_layer(
         )
     dense_output = thor_attention.dense(att_context_rots)
     _probe("after_attn_dense", dense_output)
-    _drop_he_weight_keys(
+    _drop(
         thor_attention,
         ("dense.weight", "dense.bias"),
     )
     _join_attn = f"{prefix}.join_resid_attn"
     if bts_hook is not None and bts_hook.should_refresh(_join_attn):
-        print(
-            f"  [smoke_thor_repro] join_resid_attn refresh "
-            f"pack_mode={bts_hook.pack_mode(_join_attn)}",
-            flush=True,
-        )
         dense_output = _as_object_array(
             plan_refresh_dualrail8(
                 engine, dense_output, bts_hook, _join_attn
@@ -973,21 +945,17 @@ def _forward_layer(
     ln1_out = thor_attention.layernorm(x=ln1_in, sk=None)
     _probe("after_ln1", ln1_out)
     # Attn LayerNorm linear done; free γ/β before FF weights hit GPU.
-    _drop_he_weight_keys(
+    _drop(
         thor_attention,
         ("LayerNorm.weight", "LayerNorm.bias"),
     )
-    thor_ff.to(devices)
+    with _excl():
+        thor_ff.to(devices)
 
     # Plan site ``bridge_rot_ff1`` before：刷 8 LN1（主路 inputs）。
     # FF 残差会合：``join_resid_ff`` + ``bypass.resid_ff``。
     _ff_rot_ev = f"{prefix}.bridge_rot_ff1"
     if bts_hook is not None and bts_hook.should_refresh(_ff_rot_ev):
-        print(
-            f"  [smoke_thor_repro] bridge_rot_ff1 refresh "
-            f"pack_mode={bts_hook.pack_mode(_ff_rot_ev)}",
-            flush=True,
-        )
         ln1_out = _as_object_array(
             plan_refresh_dualrail8(
                 engine,
@@ -1013,11 +981,6 @@ def _forward_layer(
     # Plan site ``linear_ff_dense1`` before：刷 64 rot copies（已是复数侧，直接刷）。
     _ff_d1_ev = f"{prefix}.linear_ff_dense1"
     if bts_hook is not None and bts_hook.should_refresh(_ff_d1_ev):
-        print(
-            f"  [smoke_thor_repro] linear_ff_dense1 refresh "
-            f"pack_mode={bts_hook.pack_mode(_ff_d1_ev)}",
-            flush=True,
-        )
         l = _as_object_array(
             plan_refresh_cts(
                 engine,
@@ -1029,7 +992,7 @@ def _forward_layer(
 
     gelu_in_wo_bs = thor_ff.dense1(l)
     _probe("after_ff_dense1", gelu_in_wo_bs[0])
-    _drop_he_weight_keys(
+    _drop(
         thor_ff,
         ("dense1.weight", "dense1.bias"),
     )
@@ -1042,11 +1005,6 @@ def _forward_layer(
     # Plan site ``linear_ff_dense2`` before：DualRail 刷 GeLU 出口 (2,8)。
     _ff_d2_ev = f"{prefix}.linear_ff_dense2"
     if bts_hook is not None and bts_hook.should_refresh(_ff_d2_ev):
-        print(
-            f"  [smoke_thor_repro] linear_ff_dense2 refresh "
-            f"pack_mode={bts_hook.pack_mode(_ff_d2_ev)}",
-            flush=True,
-        )
         gelu_out = plan_refresh_dualrail_ff(
             engine,
             gelu_out,
@@ -1057,17 +1015,12 @@ def _forward_layer(
 
     dense2_out = thor_ff.dense2(gelu_out)
     _probe("after_ff_dense2", dense2_out)
-    _drop_he_weight_keys(
+    _drop(
         thor_ff,
         ("dense2.weight", "dense2.bias"),
     )
     _join_ff = f"{prefix}.join_resid_ff"
     if bts_hook is not None and bts_hook.should_refresh(_join_ff):
-        print(
-            f"  [smoke_thor_repro] join_resid_ff refresh "
-            f"pack_mode={bts_hook.pack_mode(_join_ff)}",
-            flush=True,
-        )
         dense2_out = _as_object_array(
             plan_refresh_dualrail8(
                 engine, dense2_out, bts_hook, _join_ff
@@ -1088,7 +1041,7 @@ def _forward_layer(
     _probe("after_ln2", ln2_out)
     # No level_up(→21): next layer / plan decides rem; do not burn CT for old W@21.
 
-    _drop_he_weight_keys(
+    _drop(
         thor_ff,
         ("LayerNorm.weight", "LayerNorm.bias"),
     )
@@ -1277,16 +1230,9 @@ class HeBertHead:
         packs = list(packs8)
         if len(packs) != 8:
             raise ValueError(f"head 入口应为 8 条 DualRail，得到 {len(packs)}")
-        rem0 = int(self.engine.num_levels) - int(packs[0].level_calc)
-        print(
-            f"  [he-head] entry rem={rem0} → DualRail8 bootstrap (not in plan)",
-            flush=True,
-        )
         packs = refresh_dualrail8(
             self.engine, packs, None, "head.entry_dualrail8"
         )
-        rem1 = int(self.engine.num_levels) - int(packs[0].level_calc)
-        print(f"  [he-head] after entry bts rem={rem1}", flush=True)
 
         x_cplx = np.empty((4,), dtype=object)
         for i in range(4):
@@ -1295,10 +1241,6 @@ class HeBertHead:
             self.evaluator, self.engine, x_cplx, self.w_pool, self.b_pool
         )
         pooled[0] = self.engine.mult_scalar(pooled[0], 1.0 / self.tanh_C)
-        print(
-            f"  [he-head] tanh C={self.tanh_C:g} Stockmeyer p2(p1(z/C)) + 2×bts",
-            flush=True,
-        )
         pooled[0] = he_tanh_ct(self.engine, pooled[0], p1=self.p1, p2=self.p2)
         logits_ct = _classifier_dense(self.engine, pooled, self.w_cls, self.b_cls)
         return logits_ct

@@ -4,10 +4,10 @@ eval_softmax 的 GPU 批量版：thor_softmax + aSOR 倒数。
   - 第一次倒数：e0 = min(σ)/SIGMA_E0_DIVISOR
   - 后续 δ2 轮：e0 = 上一轮 aSOR 结束时的 en / MAX_SEQ_LENGTH / 2（THOR 公式）
   - 停止：en ≥ 1−α **或** iters ≥ max_iters（二者同时限制）
-  - α / max_iters：本文件按 task×层调参（σ 一轮；Σy² 最多两轮）
-  - shift / δ2 / 多项式系数 / THOR 常量：统一来自 ../softmax_poly.py（勿在此重复维护）
+  - 本文件独立维护：shift / δ2 / THOR 常量 / 多项式系数 / α / max_iters
+    （与 Plain/softmax_poly.py 解耦，方便调参；定稿后再同步回生产）
   - min(σ)/max(σ)：calib∪validation 并集写入 sigma_out/{task}_sigma.json
-    （min 取更小、max 取更大；接口供 softmax_poly 复用）
+    （min 取更小、max 取更大；生产 softmax_poly 读该 JSON）
   - mnli / qnli：边 hook 边统计/评估（Streaming*Tracker），不缓存全部 attention scores
 
 用法（在 nolinear/ 下）：
@@ -51,27 +51,15 @@ if _PLAIN not in sys.path:
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from softmax_poly import (  # noqa: E402
-    LAYER_EXP_DIV_BY_TASK,
-    LAYER_EXP_SHIFT_BY_TASK,
-    MAX_SEQ_LENGTH as POLY_MAX_SEQ_LENGTH,
-    MAX_SUM_SQ_ROUNDS as POLY_MAX_SUM_SQ_ROUNDS,
-    NUM_LAYERS as POLY_NUM_LAYERS,
-    SIGMA_E0_DIVISOR,
-    THOR_DELTA1,
-    THOR_EXP_POLY_COEFFS,
-    THOR_INPUT_SCALE,
-    _check_power_of_two,
-)
-
-# ===================== 配置（可独立修改）=====================
+# ===================== 配置（可独立修改；不读 softmax_poly）=====================
 TASK_NAMES = ["mrpc", "rte", "sst2", "cola", "qnli", "mnli"]
 # TASK_NAMES = ["qnli"]
 LOCAL_DATA_ROOT = "../glue_datasets/"
 FINETUNED_MODEL_ROOT = "../finetuned_weight/"
 
-MAX_SEQ_LENGTH = POLY_MAX_SEQ_LENGTH
-NUM_LAYERS = POLY_NUM_LAYERS
+MAX_SEQ_LENGTH = 128
+NUM_LAYERS = 12
+MAX_SUM_SQ_ROUNDS = 2
 TASK_NUM_LABELS: dict[str, int] = {
     "mrpc": 2,
     "rte": 2,
@@ -95,11 +83,74 @@ CALIB_INDICES_DIR = os.path.abspath(
 
 SCORE_VALID_THRESHOLD = -1e4
 
+# thor_softmax 全局常量（本文件独立副本）
+THOR_DELTA1 = 2.0
+THOR_INPUT_SCALE = 8.0
+SIGMA_E0_DIVISOR = 1.5
+# exp 逼近系数：与 THOR he_exp1 同序（最高次在前）；已乘 1533
+THOR_EXP_POLY_COEFFS: list[float] = [
+    c * 1533.0
+    for c in [
+        0.032855468333339584,
+        0.05948672763856172,
+        0.03881607331549499,
+        0.0670090353368128,
+        0.15202099984697098,
+        0.20618261949210986,
+        0.23721029007596767,
+        0.26787311936472025,
+        0.27220647178765545,
+        0.2379982262906916,
+        0.1780344447042791,
+        0.11128698173597897,
+        0.05566510463488879,
+        0.020873931555133732,
+        0.005218196900295354,
+        0.0006522770224130905,
+    ]
+]
+
+# per-task × 12 层：exp shift / delta2
+LAYER_EXP_SHIFT_BY_TASK: dict[str, list[float]] = {
+    "mrpc": [
+        14, 18, 38.5, 19.5, 18.5, 18,
+        18, 19, 31, 30, 28, 27,
+    ],
+    "rte": [
+        16, 26, 38, 26.5, 18.5, 18,
+        17, 25, 26, 26, 17.5, 16.5,
+    ],
+    "sst2": [
+        13.5, 15.5, 33.5, 22.5, 20, 19.5,
+        20.5, 20.5, 22, 22, 30, 23,
+    ],
+    "cola": [
+        12.5, 16, 31, 21, 15.5, 18,
+        16, 16, 20.5, 20.5, 23.5, 20,
+    ],
+    "qnli": [
+        16, 25, 44, 26, 25.5, 23.5,
+        17.5, 18, 27, 26.5, 25.5, 24,
+    ],
+    "mnli": [
+        16, 26.5, 44, 26.5, 24.5, 24,
+        24.5, 24, 27, 28, 28.5, 26,
+    ],
+}
+
+LAYER_EXP_DIV_BY_TASK: dict[str, list[float]] = {
+    "mrpc": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    "rte": [2.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 2.0, 2.0],
+    "sst2": [2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+    "cola": [2.0, 2.0, 4.0, 4.0, 2.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    "qnli": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    "mnli": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+}
+
 # aSOR 调参：停在 en ≥ 1−α 或 iters ≥ max_iters（二者同时限制）
-# 第一次 e0 = minσ / SIGMA_E0_DIVISOR（常数来自 softmax_poly）
-# α / max_iters 仅在本文件维护；调完后把 max_iters 同步到 softmax_poly 的 high 档
+# 第一次 e0 = minσ / SIGMA_E0_DIVISOR
+# 调完后把 max_iters 同步到 Plain/softmax_poly.py 的 high 档
 DEFAULT_ASOR_MAX_ITERS = 20
-MAX_SUM_SQ_ROUNDS = POLY_MAX_SUM_SQ_ROUNDS
 
 JSON_DIR = os.path.join(_SCRIPT_DIR, "sigma_out")
 
@@ -174,12 +225,11 @@ now = "sst2"
 # LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[now]= [x-2  for x in LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[now]]
 # LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[now] = [x-2  for x in LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[now]]
 # LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[now] = [x-1  for x in LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[now]]
-LAYER_ENABLE = [True, True, True, True, True, True, 
+LAYER_ENABLE = [True, True, True, True, True, True,
                 True, True, True, True, True, True]
 MAX_VECTORS_FOR_ERROR_EVAL: int | None = None
 ERROR_EVAL_CHUNK_SIZE = 4096
 REL_ERR_DENOM_MIN = 1e-4  # |y_ref| 低于此值不参与相对误差
-
 
 
 # Stockmeyer(4) + δ1 square(1)；aSOR 每步 HE rem=1（与 cost.SOFTMAX_ASOR_ITER_DEPTH 一致）
@@ -193,6 +243,13 @@ _THOR_P = torch.tensor(THOR_EXP_POLY_COEFFS, dtype=torch.float32)
 # =============================================================================
 
 
+def _check_power_of_two(name: str, val: float) -> int:
+    n = int(round(math.log2(val)))
+    if 2**n != int(val) and abs(2**n - val) > 1e-6:
+        raise ValueError(f"{name}={val} 须为 2 的整数幂")
+    return n
+
+
 def task_num_labels(task_name: str) -> int:
     if task_name not in TASK_NUM_LABELS:
         raise KeyError(f"未知任务 {task_name}，请在 TASK_NUM_LABELS 中配置")
@@ -202,7 +259,7 @@ def task_num_labels(task_name: str) -> int:
 def layer_exp_shift_for_task(task_name: str) -> list[float]:
     if task_name not in LAYER_EXP_SHIFT_BY_TASK:
         raise KeyError(
-            f"任务 {task_name} 未配置 softmax_poly.LAYER_EXP_SHIFT_BY_TASK"
+            f"任务 {task_name} 未配置 LAYER_EXP_SHIFT_BY_TASK"
         )
     shifts = LAYER_EXP_SHIFT_BY_TASK[task_name]
     if len(shifts) != NUM_LAYERS:
@@ -213,7 +270,7 @@ def layer_exp_shift_for_task(task_name: str) -> list[float]:
 def layer_exp_div_for_task(task_name: str) -> list[float]:
     if task_name not in LAYER_EXP_DIV_BY_TASK:
         raise KeyError(
-            f"任务 {task_name} 未配置 softmax_poly.LAYER_EXP_DIV_BY_TASK"
+            f"任务 {task_name} 未配置 LAYER_EXP_DIV_BY_TASK"
         )
     divs = LAYER_EXP_DIV_BY_TASK[task_name]
     if len(divs) != NUM_LAYERS:

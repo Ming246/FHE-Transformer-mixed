@@ -22,12 +22,14 @@ from poly_model_inference import (
     _load_raw_eval_split,
     _warmup_poly_kernels,
     abnormal_output_mask,
+    accuracy_full_oor_as_wrong,
     apply_polynomial_scheme,
     compute_flips_pct,
     get_preprocess_fn,
     install_eager_attention_poly_patch,
     mean_output_kl,
     per_sample_cross_entropy,
+    preds_oor_forced_wrong,
     validate_scheme,
     _load_tokenizer_and_model,
 )
@@ -232,17 +234,21 @@ class SchemeEvaluator:
         valid_np = ~invalid_np
         n_used = int(valid_np.sum())
 
-        if n_used > 0:
-            acc = float(accuracy_score(labels_np[valid_np], preds[valid_np]))
-            loss = float(torch.cat(loss_chunks).mean().item())
-            if self.task_name == "mrpc":
-                f1 = float(f1_score(labels_np[valid_np], preds[valid_np]))
-            else:
-                f1 = None
+        # Acc/F1：OOR 视为错误，分母为全集；loss 仍只在有限样本上平均。
+        acc = accuracy_full_oor_as_wrong(labels_np, preds, invalid_np)
+        if self.task_name == "mrpc":
+            f1 = float(
+                f1_score(
+                    labels_np,
+                    preds_oor_forced_wrong(preds, labels_np, invalid_np),
+                )
+            )
         else:
-            acc = float("nan")
-            loss = float("nan")
             f1 = None
+        if loss_chunks:
+            loss = float(torch.cat(loss_chunks).mean().item())
+        else:
+            loss = float("nan")
 
         abnormal_pct = 100.0 * n_abnormal / n_total if n_total > 0 else 0.0
         return (
@@ -316,16 +322,28 @@ class SchemeEvaluator:
             n_used,
             valid_mask,
         ) = self._eval_pass()
+        invalid_mask = ~valid_mask
         valid_t = torch.from_numpy(valid_mask)
         output_kl = mean_output_kl(
             self.baseline_logits, logits_poly, valid_mask=valid_t
         )
+        # Acc/flips/F1 Δ：全集分母；OOR 计错。loss Δ 仍在有限 logits 上。
+        base_acc_full = float(
+            accuracy_score(self.labels_np, self.baseline_preds)
+        )
+        acc_delta = acc - base_acc_full
+        flips_pct = compute_flips_pct(
+            self.baseline_preds,
+            poly_preds,
+            self.labels_np,
+            poly_invalid=invalid_mask,
+        )
+        if self.task_name == "mrpc" and self.baseline_f1 is not None:
+            base_f1_full = float(f1_score(self.labels_np, self.baseline_preds))
+            f1_delta = f1 - base_f1_full
+        else:
+            f1_delta = None
         if bool(valid_mask.any()):
-            base_acc_valid = float(
-                accuracy_score(
-                    self.labels_np[valid_mask], self.baseline_preds[valid_mask]
-                )
-            )
             base_loss_valid = float(
                 per_sample_cross_entropy(
                     self.baseline_logits, torch.from_numpy(self.labels_np).long()
@@ -333,27 +351,9 @@ class SchemeEvaluator:
                 .mean()
                 .item()
             )
-            if self.task_name == "mrpc" and self.baseline_f1 is not None:
-                base_f1_valid = float(
-                    f1_score(
-                        self.labels_np[valid_mask], self.baseline_preds[valid_mask]
-                    )
-                )
-                f1_delta = f1 - base_f1_valid
-            else:
-                f1_delta = None
-            flips_pct = compute_flips_pct(
-                self.baseline_preds[valid_mask],
-                poly_preds[valid_mask],
-                self.labels_np[valid_mask],
-            )
-            acc_delta = acc - base_acc_valid
             loss_delta = loss - base_loss_valid
         else:
-            acc_delta = float("nan")
             loss_delta = float("nan")
-            f1_delta = float("nan") if self.baseline_f1 is not None else None
-            flips_pct = float("nan")
 
         cached = SchemeEvalResult(
             output_kl=output_kl,

@@ -298,11 +298,6 @@ def gelu_direct_pack(
     if bts_prefix and bts_hook is not None:
         ev = f"{bts_prefix}.gelu_direct"
         if bts_hook.should_refresh(ev):
-            print(
-                f"  [gelu_he_ct] {ev} refresh "
-                f"pack_mode={bts_hook.pack_mode(ev)}",
-                flush=True,
-            )
             t = plan_refresh_dualrail_ff(engine, t, bts_hook, ev)
 
     out = _map_pack(
@@ -398,11 +393,6 @@ def gelu_reconstruct_pack(
     if bts_prefix and bts_hook is not None:
         recon_ev = f"{bts_prefix}.gelu_reconstruct"
         if bts_hook.should_refresh(recon_ev):
-            print(
-                f"  [gelu_he_ct] {recon_ev} refresh "
-                f"pack_mode={bts_hook.pack_mode(recon_ev)}",
-                flush=True,
-            )
             y = plan_refresh_dualrail_ff(engine, y, bts_hook, recon_ev)
 
     half_plus = np.full((2, 8), None, dtype=object)
@@ -461,11 +451,6 @@ def gelu_poly_pack(
     if bts_prefix and bts_hook is not None:
         f1_ev = f"{bts_prefix}.gelu_f1"
         if bts_hook.should_refresh(f1_ev):
-            print(
-                f"  [gelu_he_ct] {f1_ev} refresh "
-                f"pack_mode={bts_hook.pack_mode(f1_ev)}",
-                flush=True,
-            )
             t = plan_refresh_dualrail_ff(engine, t, bts_hook, f1_ev)
 
     f1 = gelu_f1_pack(engine, t, params)
@@ -473,11 +458,6 @@ def gelu_poly_pack(
     if bts_prefix and bts_hook is not None:
         f2_ev = f"{bts_prefix}.gelu_f2"
         if bts_hook.should_refresh(f2_ev):
-            print(
-                f"  [gelu_he_ct] {f2_ev} refresh "
-                f"pack_mode={bts_hook.pack_mode(f2_ev)}",
-                flush=True,
-            )
             f1 = plan_refresh_dualrail_ff(engine, f1, bts_hook, f2_ev)
 
     f2 = gelu_f2_pack(engine, f1, params)

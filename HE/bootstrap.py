@@ -174,13 +174,7 @@ def refresh_dualrail_ff(
     if prev and hasattr(hook, "remaining_keep_after"):
         keep = hook.remaining_keep_after(event_name)
     if keep is not None and hasattr(hook, "apply_discard"):
-        if int(keep) < 12:
-            print(
-                f"  [dualrail_bts] skip discard @ {event_name}: "
-                f"keep={keep}<12 (GeLU-entry needs full depth)",
-                flush=True,
-            )
-        else:
+        if int(keep) >= 12:
             for i in range(8):
                 out[0, i] = hook.apply_discard(out[0, i], remaining_keep=int(keep))
                 out[1, i] = hook.apply_discard(out[1, i], remaining_keep=int(keep))
@@ -515,7 +509,12 @@ class BootstrapHook:
 
         do_boot = self.should_refresh(event_name)
         rem_before = None
-        if do_boot and seq and self.engine is not None:
+        if (
+            do_boot
+            and self.rem_guard is not None
+            and seq
+            and self.engine is not None
+        ):
             try:
                 rem_before = int(self.engine.num_levels) - int(seq[idxs[0]].level_calc)
             except Exception:
@@ -556,20 +555,12 @@ class BootstrapHook:
                 out[i] = bootstrap_prescaled(
                     self.engine, out[i], postscale=do_post
                 )
-        rem_after = None
-        try:
-            rem_after = int(self.engine.num_levels) - int(out[idxs[0]].level_calc)
-        except Exception:
-            rem_after = None
-        if rem_before is not None and rem_after is not None:
-            print(
-                f"  [bts rem] {event_name}: rem {rem_before}→{rem_after} "
-                f"pack_mode={self.pack_mode(event_name)} "
-                f"prescale={'1' if bare else BTS_MSG_SCALE} "
-                f"postscale={'no' if bare else ('yes' if do_post else 'unpack')}",
-                flush=True,
-            )
-            if self.rem_guard is not None:
+        if self.rem_guard is not None and rem_before is not None:
+            try:
+                rem_after = int(self.engine.num_levels) - int(out[idxs[0]].level_calc)
+            except Exception:
+                rem_after = None
+            if rem_after is not None:
                 self.rem_guard.check_boot(event_name, rem_before, rem_after)
         keep = self._keep_after.get(event_name)
         if (
@@ -602,12 +593,6 @@ class BootstrapHook:
             if span <= 0:
                 continue
             if MAX_LEVEL_UP_SPAN is not None and span > int(MAX_LEVEL_UP_SPAN):
-                print(
-                    f"  [BootstrapHook] skip discard @ {event_name}: "
-                    f"span={span}>{MAX_LEVEL_UP_SPAN} "
-                    f"(keep={keep}, level_calc {src}→{target})",
-                    flush=True,
-                )
                 continue
             out[i] = self.apply_discard(out[i], remaining_keep=keep)
 

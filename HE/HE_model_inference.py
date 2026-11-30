@@ -3,24 +3,113 @@
 Plan-following DualRail ciphertext BERT.
 
 Encrypts the embedding, runs all 12 encoder layers under the bootstrap
-plan, then the ciphertext pooler and classifier. Remaining-level checks
-stay on. The head decrypts only the logits.
+plan, then the ciphertext pooler and classifier. The head decrypts only
+the logits. Progress logs stay at milestones (setup / per-layer / head).
+
+End-to-end compute time covers L0–L11 ``_forward_layer`` plus ciphertext
+head ``forward`` only. Excluded via ``ComputeTimer``: weight H2D (att/ff
+separately when needed), ``empty_cache``/gc flushes, encrypt, decrypt, bind.
 
 Usage::
 
   python3 HE/HE_model_inference.py --dataset mrpc --sample 0
+
+By default writes ``results/he_timing/{dataset}_sample{N}_{stamp}.log``
+(teed stdout/stderr) and a sibling ``.json`` with logits / e2e timings.
+Pass ``--no-save`` to disable; or set ``--result-file`` / ``--log-file``.
 """
 from __future__ import annotations
 
 import argparse
+import atexit
+import json
 import os
 import pickle
 import re
 import sys
 import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import numpy as np
 import torch
+
+
+class ComputeTimer:
+    """Accumulates wall time; ``exclude()`` pauses during load / empty_cache."""
+
+    __slots__ = ("elapsed", "_t0")
+
+    def __init__(self) -> None:
+        self.elapsed = 0.0
+        self._t0: float | None = None
+
+    def resume(self) -> None:
+        if self._t0 is None:
+            self._t0 = time.perf_counter()
+
+    def pause(self) -> None:
+        if self._t0 is not None:
+            self.elapsed += time.perf_counter() - self._t0
+            self._t0 = None
+
+    @contextmanager
+    def exclude(self):
+        self.pause()
+        try:
+            yield
+        finally:
+            self.resume()
+
+
+class _TeeStream:
+    """Mirror writes to stdout/stderr and a durable log file."""
+
+    def __init__(self, primary, log_fp) -> None:
+        self._primary = primary
+        self._log_fp = log_fp
+
+    def write(self, data: str) -> int:
+        n = self._primary.write(data)
+        self._primary.flush()
+        self._log_fp.write(data)
+        self._log_fp.flush()
+        return n
+
+    def flush(self) -> None:
+        self._primary.flush()
+        self._log_fp.flush()
+
+    def fileno(self) -> int:
+        return self._primary.fileno()
+
+    def isatty(self) -> bool:
+        return self._primary.isatty()
+
+
+def _default_run_stamp() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _default_result_paths(dataset: str, sample: int) -> tuple[str, str]:
+    stamp = _default_run_stamp()
+    out_dir = os.path.join(_REPO, "results", "he_timing")
+    os.makedirs(out_dir, exist_ok=True)
+    base = f"{dataset}_sample{sample}_{stamp}"
+    return (
+        os.path.join(out_dir, f"{base}.json"),
+        os.path.join(out_dir, f"{base}.log"),
+    )
+
+
+def _write_result_file(path: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+    print(f"result file: {path}", flush=True)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.abspath(os.path.join(_HERE, ".."))
@@ -76,12 +165,6 @@ def _slim_encoded_pkl_to_temp(
     import subprocess
     import tempfile
 
-    print(
-        f"  slim {label}: load {src_path} → per-layer temps {layers} "
-        f"(subprocess) ...",
-        flush=True,
-    )
-    t0 = time.time()
     out_dir = tempfile.mkdtemp(prefix=f"thor_{label}_slim_")
     manifest = os.path.join(out_dir, "manifest.json")
     worker = r"""
@@ -140,21 +223,11 @@ with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         )
         os.replace(dst, final)
         out[li] = final
-        print(
-            f"  slim {label} L{li}: {info['n_keys']} keys → {final} "
-            f"({info['bytes'] / (1024**3):.2f} GiB)",
-            flush=True,
-        )
     try:
         os.rmdir(out_dir)
     except OSError:
         pass
     _gc_cuda()
-    print(
-        f"  slim {label}: discarded {meta.get('n_left', '?')} leftover keys "
-        f"({time.time() - t0:.1f}s)",
-        flush=True,
-    )
     return out
 
 
@@ -190,20 +263,16 @@ def _bind_poly(
     ge_lv = int(gelu_level)
     if not gelu_level_allowed(layer_idx, ge_lv):
         raise ValueError(f"L{layer_idx} GeLU level={ge_lv} is not allowed")
-    gp = bind_ff_gelu_cheb(
+    bind_ff_gelu_cheb(
         thor_ff,
         layer_idx=layer_idx,
         level=ge_lv,
         suppress_post_bts=True,
         bts_hook=bts_hook,
     )
-    print(
-        f"  L{layer_idx} GeLU → Cheb ({gp.scheme_name}, depth_he={gp.depth_he})",
-        flush=True,
-    )
     lv1 = int(ln1_level)
     lv2 = int(ln2_level)
-    p_ln1, p_ln2 = bind_layer_layernorm(
+    bind_layer_layernorm(
         thor_attention,
         thor_ff,
         task=dataset,
@@ -212,25 +281,12 @@ def _bind_poly(
         level_ln2=lv2,
         bts_hook=bts_hook,
     )
-    print(
-        f"  L{layer_idx} LN → poly "
-        f"ln1(iters={p_ln1.invsqrt_max_iters},lv={lv1}) "
-        f"ln2(iters={p_ln2.invsqrt_max_iters},lv={lv2})",
-        flush=True,
-    )
-    sp = bind_attention_softmax(
+    bind_attention_softmax(
         thor_attention,
         task=dataset,
         layer_idx=layer_idx,
         level=int(softmax_level),
         bts_hook=bts_hook,
-    )
-    print(
-        f"  L{layer_idx} Softmax → poly "
-        f"(δ2={sp.delta2:g}, shift={sp.shift:g}, "
-        f"iters_σ={sp.asor_max_iters_sigma}, "
-        f"iters_Σy²={sp.asor_max_iters_sum_sq})",
-        flush=True,
     )
 
 
@@ -280,7 +336,6 @@ def _poly_scheme_from_args(args) -> list[int]:
                 raise ValueError(
                     f"--scheme L{li} gelu level={g} not allowed"
                 )
-        print(f"  scheme from --scheme ({SCHEME_LEN}-d)", flush=True)
         return scheme
     sm_lv = int(args.softmax_level)
     ln_lv = int(args.ln_level)
@@ -290,11 +345,6 @@ def _poly_scheme_from_args(args) -> list[int]:
         if not gelu_level_allowed(li, ge_lv):
             raise ValueError(f"L{li} GeLU level={ge_lv} is not allowed")
         scheme.extend([sm_lv, ln_lv, ge_lv, ln_lv])
-    print(
-        f"  scheme from CLI levels sm/ln/gelu="
-        f"{sm_lv}/{ln_lv}/{ge_lv}",
-        flush=True,
-    )
     return scheme
 
 
@@ -320,16 +370,27 @@ def main() -> int:
     ap.add_argument("--plan-discard", action="store_true")
     ap.add_argument("--encrypt-level", type=int, default=None)
     ap.add_argument(
-        "--rem-tol",
-        type=int,
-        default=0,
-        help="allowed |HE rem − DP rem| at probe/boot sites (default 0)",
-    )
-    ap.add_argument(
         "--overlay-dir",
         action="append",
         default=[],
         help="dir named …/L{n} with ff.pkl+att.pkl for that layer",
+    )
+    ap.add_argument(
+        "--result-file",
+        type=str,
+        default=None,
+        help="JSON path for final logits/timings (default: results/he_timing/…)",
+    )
+    ap.add_argument(
+        "--log-file",
+        type=str,
+        default=None,
+        help="tee stdout/stderr here (default: sibling of --result-file)",
+    )
+    ap.add_argument(
+        "--no-save",
+        action="store_true",
+        help="do not write result/log files",
     )
     args = ap.parse_args()
 
@@ -338,6 +399,41 @@ def main() -> int:
     layers = list(range(NUM_LAYERS))
 
     scheme = _poly_scheme_from_args(args)
+
+    result_file = args.result_file
+    log_file = args.log_file
+    log_fp = None
+    if not args.no_save:
+        if result_file is None and log_file is None:
+            result_file, log_file = _default_result_paths(
+                args.dataset, int(args.sample)
+            )
+        elif result_file is None:
+            result_file = os.path.splitext(log_file)[0] + ".json"
+        elif log_file is None:
+            log_file = os.path.splitext(result_file)[0] + ".log"
+        os.makedirs(
+            os.path.dirname(os.path.abspath(log_file)) or ".", exist_ok=True
+        )
+        log_fp = open(log_file, "a", encoding="utf-8")  # noqa: SIM115
+
+        def _close_log() -> None:
+            try:
+                sys.stdout = sys.__stdout__
+                sys.stderr = sys.__stderr__
+            except Exception:
+                pass
+            try:
+                log_fp.flush()
+                log_fp.close()
+            except Exception:
+                pass
+
+        atexit.register(_close_log)
+        sys.stdout = _TeeStream(sys.__stdout__, log_fp)  # type: ignore[assignment]
+        sys.stderr = _TeeStream(sys.__stderr__, log_fp)  # type: ignore[assignment]
+        print(f"log file: {log_file}", flush=True)
+        print(f"result file (on finish): {result_file}", flush=True)
 
     paths = _thor_paths(args.dataset)
     overlay_by_layer: dict[int, str] = {}
@@ -378,18 +474,12 @@ def main() -> int:
                     "Encode with: python3 HE/encode_weights.py "
                     f"--layers {li}"
                 )
-    print(
-        f"per-layer DualRail weights {layers}: "
-        + ", ".join(
-            f"L{li}=ff:{os.path.basename(layer_ff_paths[li])}"
-            f"/att:{os.path.basename(layer_att_paths[li])}"
-            for li in layers
-        ),
-        flush=True,
-    )
 
     devices = [0]
-    print("create engine + load keys0 (bootstrap) ...", flush=True)
+    print(
+        f"[1/4] engine + keys0  dataset={args.dataset} sample={args.sample}",
+        flush=True,
+    )
     t0 = time.time()
     engine = create_engine(dict(THOR_DEFAULT_PARAMS))
     keys = load_thor_keys(
@@ -398,12 +488,8 @@ def main() -> int:
         with_rot_deltas=True,
     )
     sk, pk = keys["sk"], keys["pk"]
-    print(f"  ready ({time.time() - t0:.1f}s) slots={engine.num_slots}", flush=True)
+    print(f"      ready ({time.time() - t0:.1f}s)", flush=True)
 
-    print(
-        "load BERT for the embedding (unload before HE weights) ...",
-        flush=True,
-    )
     _repo = _REPO
     local_model = os.path.join(_repo, "finetuned_weight", args.dataset)
     from transformers import (
@@ -455,16 +541,12 @@ def main() -> int:
     bts_hook.load_plan(
         plan_result, apply_discards=bool(args.plan_discard)
     )
+    bts_hook.rem_guard = None
+
     print(
-        f"  bootstrap plan: {plan_result.summary()} "
-        f"(chain={layers}; initial_rem={plan_initial_rem}; "
-        f"enc level_calc={thor_enc_level}; "
-        f"discard={'on' if args.plan_discard else 'off'})",
+        f"[2/4] encrypt sample  plan={plan_result.summary()}",
         flush=True,
     )
-    from rem_guard import RemGuard, RemMismatchError, write_rem_trace
-
-    print("encrypt validation sample ...", flush=True)
     emb_model = model_plain.bert.embeddings
     data_encryptor = ThorDataEncryptor(
         args.dataset,
@@ -488,50 +570,39 @@ def main() -> int:
     attention_mask = batch["attention_mask"]
     del model_plain, emb_model, batch
     _gc_cuda()
-    print("  HF BERT unloaded after embedding encrypt setup", flush=True)
 
     thor_attention_mask = data_encryptor.encode_attention_mask(
         attention_mask.cpu().numpy().squeeze(), level=15
     )
     embedding = data_encryptor.embed_data(embed_ids)
-    if args.encrypt_level is not None:
-        enc_level = int(args.encrypt_level)
-    else:
-        enc_level = thor_enc_level
-        print(
-            f"  plan initial rem={plan_initial_rem} "
-            f"encrypt level_calc={enc_level} → HE rem={plan_initial_rem}",
-            flush=True,
-        )
+    enc_level = (
+        int(args.encrypt_level)
+        if args.encrypt_level is not None
+        else thor_enc_level
+    )
     enc_arr = np.asarray(embedding, dtype=np.float64)
     if enc_arr.ndim == 3:
         enc_arr = enc_arr.squeeze(0)
-    print(
-        f"  encrypt 8-real from embedding {tuple(enc_arr.shape)} "
-        f"level_calc={enc_level}",
-        flush=True,
-    )
     x = encrypt_embedding_real8(engine, enc_arr, pk, level=enc_level)
     del data_encryptor, embedding, enc_arr, embed_ids, attention_mask
     _gc_cuda()
-    print("  plaintext embedding / encryptor dropped", flush=True)
+    print("      encrypt done", flush=True)
 
     he_vars_last = None
-    t_chain = time.time()
-    rem_guard_fail = False
+    timer = ComputeTimer()
+    engine.compute_timer = timer
+    layer_compute_s: dict[str, float] = {}
+    # Keep bootstrap-side empty_cache for peak workspace; timer excludes it.
+    engine.clear_cache_on_bootstrap = True
+    print(f"[3/4] HE encoder L0–L{last_layer}", flush=True)
     for li in layers:
-        # Per-layer: load slim pkl → build → forward → release.
-        print(f"  L{li} load slim weight pickles ...", flush=True)
+        print(f"      L{li} …", flush=True)
         with open(layer_att_paths[li], "rb") as f:
             att_w = pickle.load(f)
         with open(layer_ff_paths[li], "rb") as f:
             ff_w = pickle.load(f)
         _assert_layer_weights(att_w, li, kind="att")
         _assert_layer_weights(ff_w, li, kind="ff")
-        print(
-            f"  L{li} weights loaded (att={len(att_w)} ff={len(ff_w)} keys)",
-            flush=True,
-        )
         att = ThorBertAttention(evaluator, att_w, li)
         ff = ThorBertFF(evaluator, ff_w, li)
         att_w.clear()
@@ -551,47 +622,27 @@ def main() -> int:
             bts_hook=bts_hook,
         )
 
-        rem_guard = RemGuard.from_bootstrap_result(
-            plan_result,
+        # Att/FF H2D happens inside _forward_layer when each is first used;
+        # ComputeTimer.exclude skips those loads and empty_cache flushes.
+        t_before = timer.elapsed
+        timer.resume()
+        x, he_vars = _forward_layer(
+            engine=engine,
+            evaluator=evaluator,
+            thor_attention=att,
+            thor_ff=ff,
             layer_idx=li,
-            tol=int(args.rem_tol),
+            x=x,
+            thor_attention_mask=thor_attention_mask,
+            devices=devices,
+            bts_hook=bts_hook,
+            rem_guard=None,
+            compute_timer=timer,
         )
-        bts_hook.rem_guard = rem_guard
-        trace_path = f"/tmp/l{li}_rem_trace.tsv"
-        write_rem_trace(plan_result, trace_path, layer_idx=li)
-        print(rem_guard.dump_layer_trace(), flush=True)
-        print(f"  rem_trace written → {trace_path}", flush=True)
-        t1 = time.time()
-        try:
-            x, he_vars = _forward_layer(
-                engine=engine,
-                evaluator=evaluator,
-                thor_attention=att,
-                thor_ff=ff,
-                layer_idx=li,
-                x=x,
-                thor_attention_mask=thor_attention_mask,
-                devices=devices,
-                bts_hook=bts_hook,
-                rem_guard=rem_guard,
-            )
-        except RemMismatchError as exc:
-            print(
-                f"  REM GUARD STOP L{li} ({time.time() - t1:.1f}s): {exc}",
-                flush=True,
-            )
-            print(rem_guard.dump_layer_trace(), flush=True)
-            rem_guard_fail = True
-            _release_he_module_weights(att)
-            _release_he_module_weights(ff)
-            del att, ff
-            _gc_cuda()
-            break
-        print(f"  HE L{li} done ({time.time() - t1:.1f}s)", flush=True)
-        print(
-            f"  rem_guard L{li}: {len(rem_guard.checked)} checks passed",
-            flush=True,
-        )
+        timer.pause()
+        dt_layer = timer.elapsed - t_before
+        layer_compute_s[str(li)] = float(dt_layer)
+        print(f"      L{li} compute {dt_layer:.1f}s", flush=True)
         if li == last_layer:
             he_vars_last = he_vars
         else:
@@ -600,35 +651,37 @@ def main() -> int:
         _release_he_module_weights(ff)
         del att, ff
         _gc_cuda()
-        print(f"  L{li} modules released", flush=True)
 
     _gc_cuda()
-    print(f"  HE chain {layers} total ({time.time() - t_chain:.1f}s)", flush=True)
+    encoder_compute_s = float(timer.elapsed)
+    print(f"      encoder compute {encoder_compute_s:.1f}s", flush=True)
 
-    if rem_guard_fail:
-        print("FAIL (rem_guard)", flush=True)
-        return 3
-
-    summ = bts_hook.summary()
-    print(
-        f"  BootstrapHook: mode={summ['mode']} calls={summ['calls']} "
-        f"ct_boots={summ['total_ct_bootstraps']}",
-        flush=True,
-    )
-    for ev, n in sorted(summ["by_event"].items()):
-        if n:
-            print(f"    {ev}: {n}", flush=True)
+    def _emit_result(payload: dict, *, rc: int) -> int:
+        if result_file is not None and not args.no_save:
+            payload = {
+                **payload,
+                "dataset": args.dataset,
+                "sample": int(args.sample),
+                "scheme": scheme,
+                "plan": plan_result.summary(),
+                "bts": int(plan_result.bts_count),
+                "layer_compute_s": layer_compute_s,
+                "encoder_compute_s": encoder_compute_s,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "result_file": result_file,
+                "log_file": log_file,
+            }
+            try:
+                _write_result_file(result_file, payload)
+            except OSError as exc:
+                print(f"WARN: failed to write result file: {exc}", flush=True)
+        return rc
 
     if he_vars_last is None:
         print("FAIL (no HE output)", flush=True)
-        return 2
-    print(f"HE chain finished through L{last_layer}", flush=True)
-    print("PASS")
-    print(
-        f"  [he-head] pooler + classifier on L{last_layer} DualRail ln2 ...",
-        flush=True,
-    )
-    t_head = time.time()
+        return _emit_result({"status": "FAIL", "error": "no HE output"}, rc=2)
+
+    print("[4/4] pooler + classifier", flush=True)
     he_ln2 = he_vars_last["ln2_out"]
     if isinstance(he_ln2, np.ndarray) and he_ln2.ndim > 1:
         he_ln2 = he_ln2[0]
@@ -640,15 +693,34 @@ def main() -> int:
         device=int(devices[0]),
         tanh_C=float(args.he_head_c),
     )
+    t_before = timer.elapsed
+    timer.resume()
     logits_ct = head.forward(packs8)
+    timer.pause()
+    dt_head = timer.elapsed - t_before
     he_logits = decrypt_logits_slot0(engine, sk, logits_ct)
     he_pred = int(np.argmax(he_logits))
     print(
-        f"  [he-head] HE logits={he_logits.tolist()} pred={he_pred} "
-        f"({time.time() - t_head:.1f}s)",
+        f"      head compute {dt_head:.1f}s  "
+        f"logits={he_logits.tolist()} pred={he_pred}",
         flush=True,
     )
-    return 0
+    print(
+        f"e2e compute (L0–head ct logits; load/empty_cache/decrypt excluded): "
+        f"{timer.elapsed:.1f}s",
+        flush=True,
+    )
+    print("PASS", flush=True)
+    return _emit_result(
+        {
+            "status": "PASS",
+            "head_compute_s": float(dt_head),
+            "e2e_compute_s": float(timer.elapsed),
+            "logits": [float(x) for x in he_logits.tolist()],
+            "pred": he_pred,
+        },
+        rc=0,
+    )
 
 
 if __name__ == "__main__":

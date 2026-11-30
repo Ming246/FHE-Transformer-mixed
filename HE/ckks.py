@@ -64,14 +64,30 @@ class CkksEngine(ckks_engine):
         return super().encodecrypt(m, pk, level, padding)
     
     def bootstrap(self, ct):
-        for device in self.ntt.devices:
-            with torch.cuda.device(device):
-                torch.cuda.empty_cache()
-        temp = ct
-        ct_bs = bs.bootstrap(self, temp, self.bs_key, self.evk, self.conj_key, self.pk)
-        for device in self.ntt.devices:
-            with torch.cuda.device(device):
-                torch.cuda.empty_cache()
+        # Optional defensive clears around the large bootstrap workspace.
+        # Wall-time of empty_cache is excluded from ComputeTimer when attached.
+        def _clear_cache():
+            for device in self.ntt.devices:
+                with torch.cuda.device(device):
+                    torch.cuda.empty_cache()
+
+        timer = getattr(self, "compute_timer", None)
+        clear = bool(getattr(self, "clear_cache_on_bootstrap", True))
+
+        def _maybe_clear():
+            if not clear:
+                return
+            if timer is not None:
+                with timer.exclude():
+                    _clear_cache()
+            else:
+                _clear_cache()
+
+        _maybe_clear()
+        ct_bs = bs.bootstrap(
+            self, ct, self.bs_key, self.evk, self.conj_key, self.pk
+        )
+        _maybe_clear()
         return ct_bs
     
     #Mult
