@@ -596,13 +596,13 @@ def thor_exp_ct(
     ]
     _probe_rem(rem_probe, "softmax_exp_stockmeyer", engine, out[0])
 
-    # #4 → #5：plan 说刷就刷
-    if (
-        bts_hook is not None
-        and bts_square_event
-        and bts_hook.should_refresh(bts_square_event)
-    ):
-        out = list(bts_hook.refresh(bts_square_event, out))
+    # #4 → #5：plan real_pack → 8 real→4 cplx bts（与 cost_ct=n//2 对齐）
+    if bts_hook is not None and bts_square_event:
+        from bootstrap import plan_refresh_dualrail8
+
+        out = plan_refresh_dualrail8(
+            engine, out, bts_hook, bts_square_event
+        )
 
     # #5 softmax_exp_square_0（及 δ1>2 时的后续平方）
     for i in range(len(out)):
@@ -626,7 +626,7 @@ def dualrail_softmax_exit(
 ):
     """Native THOR DualRail exit: 8 real → 128 real α copies.
 
-    Plan 刷主路 **inv**（``direct``，1 CT）。旁路 exp 由
+    Plan 刷主路 **inv**（``direct``，1 CT；事件 ``plain_ct=1``）。旁路 exp 由
     ``bypass.softmax_exit_exp`` + ``align_join``（可 level_up inv）。
     """
     if (
@@ -715,9 +715,8 @@ def he_softmax_poly(
     if n2 < 1:
         raise ValueError(f"poly Softmax expects delta2≥2 (n2≥1), got {d2}")
 
-    # before #4 stockmeyer；#5 square 在 thor_exp_ct 内
-    # ``softmax_exp_stockmeyer`` 段首 DualRail 刷在 ``smoke_thor_repro``
-    # （8 real→4 cplx，与 plan cost_ct=4 / real_pack 一致）。这里不再 hook。
+    # before #4 stockmeyer：段首 DualRail 刷在 ``bert._forward_layer``
+    # （8→4，与 plan cost_ct=4 / real_pack 一致）。#5 square 在 thor_exp_ct 内。
     packs = [x[i] for i in range(8)]
     _probe_rem(rem_probe, "entry", engine, packs[0])
 
@@ -730,9 +729,14 @@ def he_softmax_poly(
         bts_square_event=f"{bts_prefix}.softmax_exp_square_0",
         rem_probe=rem_probe,
     )
+    # plan real_pack：8 exp → 4 cplx bts → unpack（与 cost_ct=4 对齐）
     mask_ev = f"{bts_prefix}.softmax_attn_mask"
-    if bts_hook is not None and bts_hook.should_refresh(mask_ev):
-        exp_cts = list(bts_hook.refresh(mask_ev, exp_cts))
+    if bts_hook is not None:
+        from bootstrap import plan_refresh_dualrail8
+
+        exp_cts = plan_refresh_dualrail8(
+            engine, list(exp_cts), bts_hook, mask_ev
+        )
     exp_u = np.full((8,), None, dtype=object)
     for i in range(8):
         exp_u[i] = engine.rescale(engine.pt_ct_mult(attention_mask[i], exp_cts[i]))

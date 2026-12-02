@@ -29,6 +29,9 @@ bts 后应保留的剩余深度。
 DP 状态是 **(spine rem, resid, side, aux)**。会合只做
 ``min(主路 rem, 旁路 rem)``（两侧都不在会合点刷）；HE ``align_join``
 按该 rem ``level_up``。段首刷只发生在非会合事件。
+``min`` 不破坏最优子结构——旁路 rem 已在状态里；同状态取更小历史
+bts 仍合法。DP 最优的是主路放置；旁路对齐 bts 按 rem 轨迹事后计，
+不保证 spine+bypass 联合最少（见 ``docs/HE_BOOTSTRAP_COST.md``）。
 
 现行微事件划分：**全部 atomic**（不可再拆、段内不可中途 bts；
 ``rem >= depth + LIBERATE_MIN_LEAVE_REM``，不够则段首 before-boot）。
@@ -102,6 +105,7 @@ from softmax_poly import (
     LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK,
     LAYER_EXP_DIV_BY_TASK,
     SOFTMAX_LEVEL_KEYS,
+    layer_exp_div,
 )
 
 # ---------------------------------------------------------------------------
@@ -270,12 +274,10 @@ DISCARD_MAX_SPAN: int | None = None
 #   - ``real_pack``：unpack 时 ``mult_scalar(×½·0.01)`` 一次 rescale
 # 两种 pack_mode 落地 rem 均为 budget−1。
 # 段首刷计费约定（与 HE hook 对齐）：
-#   - **普通打包**（如 8 real DualRail / an·bn 两实数）：打包成复数再刷再 unpack；
-#     ``layout=real`` → cost = n//2；``dualrail_depth=1`` → 走 real_pack。
-#   - **已是复数/单 CT**：直接刷；``layout=dualrail``（或 ``cost_ct``）→ cost = n；
-#     ``dualrail_depth=0`` → 走 direct（仍付 postscale 税）。
-DUALRAIL_UNPACK_DEPTH = 1  # == BTS_POST_DEPTH；direct / real_pack 共用落地税
-BTS_POST_DEPTH = DUALRAIL_UNPACK_DEPTH
+#   - ``layout=dualrail`` → ``direct``（已是复数 spine）；cost = n。
+#   - ``layout=real`` 且条数 ≤ 1 → ``direct``；cost = max(1, n//2)。
+#   - ``layout=real`` 且条数 > 1 → ``real_pack``（pack→bts→unpack）；cost = max(1, n//2)。
+BTS_POST_DEPTH = 1  # direct / real_pack 共用落地税（刷后 ×INV / unpack×½·INV）
 
 # Softmax 通路（非多项式；对照 softmax_he_ct / DualRail exit）
 # poly 审计深度仍在 kind=softmax 事件；下列 pathway 只调 HE rem / 放置。
@@ -371,10 +373,9 @@ class Event:
     boot_slot_ct: int = 0
     # Deprecated：保留字段以免旧调用炸掉；DP 已忽略（一律可选）。
     force_bootstrap: bool = False
-    # 兼容字段（DP 已不选 DualRail pack；保留以免旧调用炸掉）。
+    # 兼容字段（保留以免旧调用炸掉）。
     plain_ct: int | None = None  # 现场刷条数；默认 ct_in(+join)
     dualrail_ct: int | None = None  # 已弃用
-    dualrail_depth: int = 0  # 已弃用（不扣 unpack 税）
     boot_ct: int | None = None
     no_level_discard: bool = False
     # 现行微事件划分：**一律 atomic**（不可再拆、段内不可中途 bts；
@@ -449,8 +450,6 @@ class Event:
             raise ValueError(f"dualrail_ct 须为正：{self.name}")
         if self.plain_ct is not None and self.plain_ct <= 0:
             raise ValueError(f"plain_ct 须为正：{self.name}")
-        if self.dualrail_depth < 0:
-            raise ValueError(f"dualrail_depth 不能为负：{self.name}")
         if self.layout not in ("real", "dualrail"):
             raise ValueError(f"layout 须为 real|dualrail：{self.name}")
         if self.cost_ct is not None and self.cost_ct <= 0:
@@ -984,7 +983,7 @@ def account_bypass_bts(
 
 
 def _validate_scheme_poly_only(scheme: list[int], task_name: str = "") -> None:
-    """bts 路径不允许 original(3)。"""
+    """bts 路径不允许 original(2)。"""
     validate_scheme(scheme, task_name)
     for idx, level in enumerate(scheme):
         if level not in (0, 1):
@@ -1014,7 +1013,6 @@ def _ev(
     boot_ct: int | None = None,
     plain_ct: int | None = None,
     dualrail_ct: int | None = None,
-    dualrail_depth: int = 0,
     no_level_discard: bool = False,
     atomic: bool = True,  # ignored: all micro-events are atomic
     layout: str = "real",
@@ -1047,7 +1045,6 @@ def _ev(
         boot_ct=boot_ct,
         plain_ct=plain_ct,
         dualrail_ct=dualrail_ct,
-        dualrail_depth=dualrail_depth,
         no_level_discard=no_level_discard,
         atomic=True,
         layout=layout,
@@ -1081,7 +1078,7 @@ def _softmax_params(
     iters_sq2 = LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[task_name][level_key][
         layer_idx
     ]
-    exp_div = LAYER_EXP_DIV_BY_TASK[task_name][layer_idx]
+    exp_div = layer_exp_div(task_name, layer_idx, level_key)
     rounds = log2_ceil(exp_div)
     iters_sum_sq = [iters_sq1]
     if rounds >= 2:
@@ -1120,11 +1117,11 @@ def _append_softmax_dualrail_exit(
             layer_idx,
             "pathway",
             ct_peak=g.ct_alpha_copies,
-            plain_ct=g.ct_att_score,
-            layout="real",
+            # 主路只刷 inv（1 CT、direct）；exp 旁路走 join_ct / bypass
+            plain_ct=CT_SOFTMAX_INV_SPINE,
+            layout="dualrail",
             no_level_discard=True,
             atomic=True,
-            # 主路径 = inv（1）；exp 旁路会合计入 join_ct
             cost_ct=1 if use_aux else None,
             join_slot=SLOT_AUX if use_aux else None,
             join_ct=(g.ct_att_score // 2) if use_aux else 0,
@@ -1144,8 +1141,7 @@ def _append_softmax_exp_events(
     """
     g = active_geometry()
     peak = g.ct_att_score * g.stockmeyer_live_factor
-    # Stockmeyer 整段不可中途 bts；不够 rem 只能段首刷（8 real，计价 n//2）。
-    # HE：smoke DualRail8 unpack ×½ → dualrail_depth=1。
+    # Stockmeyer 整段不可中途 bts；不够 rem 只能段首刷（8 real → real_pack，计价 n//2）。
     events.append(
         _ev(
             prefix,
@@ -1159,7 +1155,6 @@ def _append_softmax_exp_events(
             plain_ct=g.ct_att_score,
             layout="real",
             atomic=True,
-            dualrail_depth=DUALRAIL_UNPACK_DEPTH,
         )
     )
     events.append(
@@ -1319,7 +1314,6 @@ def _append_softmax_events(
                     "softmax",
                     plain_ct=2,
                     layout="real",
-                    dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                     atomic=True,
                 )
             )
@@ -1382,7 +1376,6 @@ def _append_gelu_events(
                 plain_ct=F,
                 layout="real",
                 atomic=True,
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
             )
         )
         actual = sum(
@@ -1422,7 +1415,6 @@ def _append_gelu_events(
                 plain_ct=F,
                 layout="real",
                 atomic=True,
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                 entry_save_slot=SLOT_SIDE,
             )
         )
@@ -1440,7 +1432,6 @@ def _append_gelu_events(
                 plain_ct=F,
                 layout="real",
                 atomic=True,
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
             )
         )
     if recon_d > 0:
@@ -1457,7 +1448,6 @@ def _append_gelu_events(
                 plain_ct=F,
                 layout="real",
                 atomic=True,
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                 join_slot=SLOT_SIDE,
                 join_ct=F,
                 clear_slot=SLOT_SIDE,
@@ -1515,7 +1505,6 @@ def _append_layernorm_events(
             # 8 real 普通打包 → DualRail：cost=4，落地 budget−1
             plain_ct=hr,
             layout="real",
-            dualrail_depth=DUALRAIL_UNPACK_DEPTH,
             atomic=True,
         )
     )
@@ -1531,7 +1520,6 @@ def _append_layernorm_events(
             # 段首刷 8×enc_l。方差主路 d=2；分子只到 sum_x 的 cm_mult（d=1）。
             plain_ct=hr,
             layout="real",
-            dualrail_depth=DUALRAIL_UNPACK_DEPTH,
             atomic=True,
             save_slot=SLOT_SIDE,
             save_slot_depth=1,
@@ -1565,7 +1553,6 @@ def _append_layernorm_events(
                 # 2 实数 an/bn 普通打包 → DualRail：cost=1，落地 budget−1
                 plain_ct=CT_LN_INVSQRT_SPINE,
                 layout="real",
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                 atomic=True,
             )
         )
@@ -1737,7 +1724,6 @@ def build_bootstrap_events(
                 "bridge",
                 plain_ct=Hr,
                 layout="real",
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                 join_slot=SLOT_RESID,
                 join_ct=Hr,
                 clear_slot=SLOT_RESID,
@@ -1764,7 +1750,6 @@ def build_bootstrap_events(
                 # 段首刷会刷新 FF 残差 ln1_out
                 plain_ct=Hr,
                 layout="real",
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                 boot_slot_on_before=SLOT_RESID,
             )
         )
@@ -1798,7 +1783,6 @@ def build_bootstrap_events(
                 "linear",
                 layout="real",
                 atomic=True,
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
             )
         )
         events.append(
@@ -1812,7 +1796,6 @@ def build_bootstrap_events(
                 "bridge",
                 plain_ct=Hr,
                 layout="real",
-                dualrail_depth=DUALRAIL_UNPACK_DEPTH,
                 join_slot=SLOT_RESID,
                 join_ct=Hr,
                 clear_slot=SLOT_RESID,
@@ -1932,12 +1915,12 @@ def pack_mode_for_event(ev: Event) -> str:
     """
     Bts 段首刷新模式。
 
-    - ``direct``：复数 spine / 单条 real → bootstrap + ×INV（落地 budget−1）。
-    - ``real_pack``：多条 real 且 ``dualrail_depth>0`` → pack→bts→unpack×(½·INV)。
+    - ``direct``：``layout=dualrail``（已是复数 spine）或实数条数 ≤ 1
+      → bootstrap + ×INV（落地 budget−1）。
+    - ``real_pack``：``layout=real`` 且条数 > 1
+      → pack→bts→unpack×(½·INV)（落地同为 budget−1）。
     """
     if ev.layout == "dualrail":
-        return "direct"
-    if int(ev.dualrail_depth) <= 0:
         return "direct"
     if _spine_plain_ct(ev) <= 1:
         return "direct"
@@ -2758,7 +2741,8 @@ def run_phase_d_audit(
 
             # pathway：mask + DualRail exit + 每轮 Σy² apply
             for layer_idx in range(NUM_LAYERS):
-                rounds = log2_ceil(LAYER_EXP_DIV_BY_TASK[task][layer_idx])
+                sm_lv = int(scheme[scheme_index(layer_idx, "softmax")])
+                rounds = log2_ceil(layer_exp_div(task, layer_idx, sm_lv))
                 expect_pw = (
                     DEPTH_SOFTMAX_ATTN_MASK
                     + DEPTH_SOFTMAX_EXIT

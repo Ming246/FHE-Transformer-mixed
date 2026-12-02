@@ -457,11 +457,17 @@ def main() -> int:
             layer_ff_paths[li] = encoded_layer_pkl(
                 args.dataset, "ff", li, gelu_level=scheme[li * 4 + 2]
             )
-            layer_att_paths[li] = encoded_layer_pkl(args.dataset, "att", li)
+            layer_att_paths[li] = encoded_layer_pkl(
+                args.dataset,
+                "att",
+                li,
+                softmax_level=scheme[li * 4 + 0],
+            )
     _require_assets(
         paths,
         layers=[li for li in layers if li not in overlay_by_layer],
         gelu_levels={li: scheme[li * 4 + 2] for li in layers},
+        softmax_levels={li: scheme[li * 4 + 0] for li in layers},
     )
     for li in layers:
         for kind, p in (

@@ -585,6 +585,7 @@ def _require_assets(
     layers: list[int] | None = None,
     need_pooler_cls: bool = False,
     gelu_levels: dict[int, int] | None = None,
+    softmax_levels: dict[int, int] | None = None,
 ) -> None:
     missing = []
     for k in ("dataset",):
@@ -595,7 +596,10 @@ def _require_assets(
         dataset = os.path.basename(paths["encoded_dir"])
     if layers:
         for li in layers:
-            att_p = encoded_layer_pkl(dataset, "att", li)
+            s_lv = 1 if softmax_levels is None else int(softmax_levels[li])
+            att_p = encoded_layer_pkl(
+                dataset, "att", li, softmax_level=s_lv
+            )
             if not os.path.isfile(att_p):
                 missing.append(f"att_L{li}={att_p}")
             g_lv = 1 if gelu_levels is None else int(gelu_levels[li])
@@ -611,7 +615,7 @@ def _require_assets(
             "Missing THOR assets "
             + ", ".join(missing)
             + ". Encode with: python3 HE/encode_weights.py "
-            "(FF: ff_L{n}_low.pkl / ff_L{n}_high.pkl)"
+            "(ATT: att_L{n}_{low|high}.pkl; FF: ff_L{n}_{low|high}.pkl)"
         )
 
 
@@ -703,7 +707,7 @@ def _forward_layer(
         plan_refresh_cts,
         plan_refresh_dualrail8,
         plan_refresh_dualrail_ff,
-        refresh_dualrail8,
+        plan_refresh_dualrail_reals,
     )
     from nonlinear.softmax import align_join
 
@@ -832,24 +836,16 @@ def _forward_layer(
         ("query.weight", "query.bias", "key.weight", "key.bias"),
     )
 
-    # Softmax 前 DualRail：仅 plan 站点（score / stockmeyer）。
+    # Softmax 前 DualRail：plan real_pack（8→4），与 cost_ct=4 对齐。
     if bts_hook is not None:
-        for _sev in (
-            f"{prefix}.softmax_exp_stockmeyer",
-        ):
-            if not bts_hook.should_refresh(_sev):
-                continue
-            from bootstrap import refresh_dualrail8
-
-            sftmx_in = _as_object_array(
-                refresh_dualrail8(
-                    engine,
-                    list(sftmx_in),
-                    bts_hook,
-                    _sev,
-                )
+        sftmx_in = _as_object_array(
+            plan_refresh_dualrail8(
+                engine,
+                list(sftmx_in),
+                bts_hook,
+                f"{prefix}.softmax_exp_stockmeyer",
             )
-            break
+        )
     _probe("after_bts_score", sftmx_in)
 
     sftmx_out = thor_attention.softmax(
@@ -857,11 +853,12 @@ def _forward_layer(
     )
     _probe("after_softmax", sftmx_out)
 
-    # Plan site ``linear_att_context`` before：刷 128 α（主路 inputs；V 旁路见下）。
+    # Plan site ``linear_att_context`` before：real_pack 128 α→64 cplx bts
+    # （Re||Im 与 DualRail exit 一致；cost_ct=A//2）。
     _ctx_ev = f"{prefix}.linear_att_context"
     if bts_hook is not None and bts_hook.should_refresh(_ctx_ev):
         sftmx_out = _as_object_array(
-            plan_refresh_cts(
+            plan_refresh_dualrail_reals(
                 engine,
                 list(sftmx_out),
                 bts_hook,

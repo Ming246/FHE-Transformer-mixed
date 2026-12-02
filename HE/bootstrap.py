@@ -61,7 +61,7 @@ def _resolve_dualrail_scale_after(scale_after: float | None) -> float:
     return float(scale_after)
 
 
-def refresh_dualrail8(
+def refresh_dualrail_reals(
     engine,
     packs,
     hook: Any | None,
@@ -71,19 +71,23 @@ def refresh_dualrail8(
     scale_after: float | None = None,
 ) -> list:
     """
-    Bootstrap 8 real DualRail packs as 4 complex CTs.
+    Bootstrap ``2k`` real DualRail packs as ``k`` complex CTs.
 
+    Layout: ``packs[0:k]`` = Re, ``packs[k:2k]`` = Im（与 8→4 / 128→64 一致）。
     解包恒等：``z+conj=2Re``，默认 ``scale_after=½·INV``（融合消息恢复）。
-    刷前 ``×100``（无深度）在 ``hook.refresh`` / companion 路径内完成。
+    刷前 ``×BTS_MSG_SCALE``（无深度）在 ``hook.refresh`` 内完成。
     ``hook is None``：强制 bootstrap（旁路伴侣，不计 plan）。
-    否则走 ``hook.refresh``（plan / always / noop）。
+    否则走 ``hook.refresh``（plan / always / noop）；实际 ``engine.bootstrap``
+    次数 = ``k``（与 plan ``cost_ct = n//2`` / ``real_pack`` 对齐）。
     """
     packs = list(packs)
-    if len(packs) != 8:
-        raise ValueError(f"expected 8 packs, got {len(packs)}")
+    n = len(packs)
+    if n < 2 or n % 2 != 0:
+        raise ValueError(f"expected even real count ≥2, got {n}")
+    half = n // 2
     temps = []
-    for i in range(4):
-        temp = engine.cc_add(packs[i], engine.imult(packs[i + 4]))
+    for i in range(half):
+        temp = engine.cc_add(packs[i], engine.imult(packs[i + half]))
         if scale_before is not None:
             if int(temp.level_calc) < int(engine.num_levels) - 1:
                 temp = engine.mult_scalar(temp, float(scale_before))
@@ -96,11 +100,11 @@ def refresh_dualrail8(
             bootstrap_prescaled(engine, t, postscale=False) for t in temps
         ]
         out = list(packs)
-        for i in range(4):
+        for i in range(half):
             conj = engine.conjugate(temps[i])
             out[i] = engine.cc_add(temps[i], conj)
-            out[i + 4] = engine.imult(engine.cc_sub(conj, temps[i]))
-        for i in range(8):
+            out[i + half] = engine.imult(engine.cc_sub(conj, temps[i]))
+        for i in range(n):
             out[i] = engine.mult_scalar(out[i], s)
         return out
 
@@ -112,19 +116,42 @@ def refresh_dualrail8(
         hook.apply_discards = prev
 
     out = list(packs)
-    for i in range(4):
+    for i in range(half):
         conj = engine.conjugate(temps[i])
         out[i] = engine.cc_add(temps[i], conj)
-        out[i + 4] = engine.imult(engine.cc_sub(conj, temps[i]))
-    for i in range(8):
+        out[i + half] = engine.imult(engine.cc_sub(conj, temps[i]))
+    for i in range(n):
         out[i] = engine.mult_scalar(out[i], s)
     keep = None
     if prev and hasattr(hook, "remaining_keep_after"):
         keep = hook.remaining_keep_after(event_name)
     if keep is not None and hasattr(hook, "apply_discard"):
-        for i in range(8):
+        for i in range(n):
             out[i] = hook.apply_discard(out[i], remaining_keep=int(keep))
     return out
+
+
+def refresh_dualrail8(
+    engine,
+    packs,
+    hook: Any | None,
+    event_name: str,
+    *,
+    scale_before: float | None = None,
+    scale_after: float | None = None,
+) -> list:
+    """Bootstrap 8 real DualRail packs as 4 complex CTs（``refresh_dualrail_reals``）。"""
+    packs = list(packs)
+    if len(packs) != 8:
+        raise ValueError(f"expected 8 packs, got {len(packs)}")
+    return refresh_dualrail_reals(
+        engine,
+        packs,
+        hook,
+        event_name,
+        scale_before=scale_before,
+        scale_after=scale_after,
+    )
 
 
 def refresh_dualrail_ff(
@@ -194,6 +221,35 @@ def refresh_cts(
     return list(hook.refresh(event_name, seq))
 
 
+def plan_refresh_dualrail_reals(
+    engine,
+    packs,
+    hook: Any | None,
+    event_name: str,
+    *,
+    scale_before: float | None = None,
+    scale_after: float | None = None,
+) -> list:
+    """
+    Plan 驱动的 DualRail real 刷新（``real_pack``：2k→k cplx→bts→unpack×(½·INV)）。
+    """
+    packs = list(packs)
+    if hook is None:
+        raise RuntimeError(
+            f"plan_refresh_dualrail_reals requires hook ({event_name})"
+        )
+    if not hook.should_refresh(event_name):
+        return packs
+    return refresh_dualrail_reals(
+        engine,
+        packs,
+        hook,
+        event_name,
+        scale_before=scale_before,
+        scale_after=scale_after,
+    )
+
+
 def plan_refresh_dualrail8(
     engine,
     packs,
@@ -207,11 +263,9 @@ def plan_refresh_dualrail8(
     Plan 驱动的 8-pack 刷新（``real_pack``：8 real→4 cplx→bts→unpack×(½·INV)）。
     """
     packs = list(packs)
-    if hook is None:
-        raise RuntimeError(f"plan_refresh_dualrail8 requires hook ({event_name})")
-    if not hook.should_refresh(event_name):
-        return packs
-    return refresh_dualrail8(
+    if len(packs) != 8:
+        raise ValueError(f"expected 8 packs, got {len(packs)}")
+    return plan_refresh_dualrail_reals(
         engine,
         packs,
         hook,

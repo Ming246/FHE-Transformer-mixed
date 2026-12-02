@@ -4,14 +4,16 @@ Encode DualRail THOR weights, **one pickle per layer**.
 
 Writes (under ``encoded_models/{dataset}/``)::
 
-  ff_L{0..11}_low.pkl   FC1 scale=1 + FC2/LN2（GeLU low/direct）
-  ff_L{0..11}_high.pkl  FC1 scale=1/C + FC2/LN2（GeLU high/composite）
-  att_L{0..11}.pkl      ~3 GiB each (QKV / W_O / LN1 tiles)
-  pooler.pkl            small
-  cls.pkl               classifier (after last att encode)
+  ff_L{0..11}_low.pkl    FC1 scale=1 + FC2/LN2（GeLU low/direct）
+  ff_L{0..11}_high.pkl   FC1 scale=1/C + FC2/LN2（GeLU high/composite）
+  att_L{0..11}_low.pkl   KEY bake with Softmax low δ2（+ Q/V/W_O/LN1）
+  att_L{0..11}_high.pkl  KEY bake with Softmax high δ2
+  pooler.pkl             small
+  cls.pkl                classifier (after last att encode)
 
-Does **not** write the old monolithic ``ff.pkl`` / ``att.pkl``.
-Each layer is dumped and dropped before the next, so RSS stays ~one layer.
+Does **not** write the old monolithic ``ff.pkl`` / ``att.pkl`` /
+unsuffixed ``att_L{n}.pkl``. Each layer is dumped and dropped before the
+next, so RSS stays ~one layer.
 
 Usage::
 
@@ -37,9 +39,17 @@ import torch
 
 
 def ff_gelu_tag(gelu_level: int) -> str:
-    """GeLU scheme slot → FF pickle tag. 0/3 → low (no /C); else high (/C)."""
+    """GeLU scheme slot → FF pickle tag. 0/2 → low (no /C); else high (/C)."""
     lv = int(gelu_level)
-    if lv in (0, 3):
+    if lv in (0, 2):
+        return "low"
+    return "high"
+
+
+def att_softmax_tag(softmax_level: int) -> str:
+    """Softmax scheme slot → ATT pickle tag. 0/2 → low δ2; else high δ2."""
+    lv = int(softmax_level)
+    if lv in (0, 2):
         return "low"
     return "high"
 
@@ -53,13 +63,23 @@ def encoded_layer_pkl(
     thor_root: str = _HERE,
     gelu_level: int | None = None,
     ff_tag: str | None = None,
+    softmax_level: int | None = None,
+    att_tag: str | None = None,
 ) -> str:
-    """``…/encoded_models/{dataset}/{att_Ln|ff_Ln_{low|high}}.pkl``."""
+    """``…/encoded_models/{dataset}/{att_Ln|ff_Ln}_{low|high}.pkl``."""
     if kind not in ("ff", "att"):
         raise ValueError(f"kind must be ff|att, got {kind!r}")
     root = encoded_dir or os.path.join(thor_root, "encoded_models", dataset)
     if kind == "att":
-        return os.path.join(root, f"att_L{int(layer_idx)}.pkl")
+        if att_tag is None:
+            if softmax_level is None:
+                raise ValueError(
+                    "att pickle requires softmax_level or att_tag=low|high"
+                )
+            att_tag = att_softmax_tag(softmax_level)
+        if att_tag not in ("low", "high"):
+            raise ValueError(f"att_tag must be low|high, got {att_tag!r}")
+        return os.path.join(root, f"att_L{int(layer_idx)}_{att_tag}.pkl")
     if ff_tag is None:
         if gelu_level is None:
             raise ValueError("ff pickle requires gelu_level or ff_tag=low|high")
@@ -152,8 +172,13 @@ from gelu_poly import gelu_ff1_encode_scale  # noqa: E402
 from softmax_poly import k_key_encode_scale  # noqa: E402
 
 
-def _attach_key_encode_scale(encoder, dataset: str) -> None:
-    encoder._k_key_encode_scale_fn = lambda layer: k_key_encode_scale(dataset, layer)
+def _attach_key_encode_scale(
+    encoder, dataset: str, *, level: int | str = 1
+) -> None:
+    """Fallback KEY scale when ``encode_att`` is called without ``key_scale``."""
+    encoder._k_key_encode_scale_fn = lambda layer, _lv=level: k_key_encode_scale(
+        dataset, layer, _lv
+    )
 
 
 def main() -> int:
@@ -177,6 +202,15 @@ def main() -> int:
         choices=("both", "low", "high"),
         default="both",
         help="FF pickle(s): low=FC1×1, high=FC1×1/C, both=two files (default)",
+    )
+    ap.add_argument(
+        "--att-softmax",
+        choices=("both", "low", "high"),
+        default="both",
+        help=(
+            "ATT pickle(s): KEY bake with Softmax low/high δ2, "
+            "both=two files (default)"
+        ),
     )
     ap.add_argument(
         "--model",
@@ -297,22 +331,45 @@ def main() -> int:
         print("-" * 50)
         print(f"Encoding start for {args.dataset} Attention", flush=True)
         encoder = ThorModelEncoder(engine, model_dir, dataset=args.dataset)
-        _attach_key_encode_scale(encoder, args.dataset)
         encoder.weights_m = dict(encoder.weights_m)
         _normalize_layernorm_keys(encoder.weights_m)
         keys = list(encoder.weights_m.keys())
         encoder.weights_pt = {key: None for key in keys}
+        att_tags = (
+            ("low", "high")
+            if args.att_softmax == "both"
+            else (args.att_softmax,)
+        )
+        abs_out = os.path.abspath(out_dir)
         for layer in layers:
-            print(f"Att layer {layer}", flush=True)
-            encoder.encode_att(layer)
-            _dump_layer_pkl(
-                encoder.weights_pt,
-                encoded_layer_pkl(
-                    args.dataset, "att", layer, encoded_dir=os.path.abspath(out_dir)
-                ),
-                layer,
-                label="att",
-            )
+            print(f"Att layer {layer} tags={att_tags}", flush=True)
+            first = True
+            for i, tag in enumerate(att_tags):
+                sm_lv = 0 if tag == "low" else 1
+                scale = k_key_encode_scale(args.dataset, layer, sm_lv)
+                rest = first
+                print(
+                    f"  encode KEY scale={scale:g} rest={rest} → {tag}",
+                    flush=True,
+                )
+                encoder.encode_att(
+                    layer, key_scale=scale, encode_rest=rest
+                )
+                last = i == len(att_tags) - 1
+                _dump_layer_pkl(
+                    encoder.weights_pt,
+                    encoded_layer_pkl(
+                        args.dataset,
+                        "att",
+                        layer,
+                        encoded_dir=abs_out,
+                        att_tag=tag,
+                    ),
+                    layer,
+                    label=f"att/{tag}",
+                    drop=last,
+                )
+                first = False
         if not args.skip_cls:
             encoder.encode_cls()
             _dump_named_pkl(
@@ -345,17 +402,24 @@ def main() -> int:
                         flush=True,
                     )
         if do_att:
-            p = encoded_layer_pkl(
-                args.dataset,
-                "att",
-                layer,
-                encoded_dir=os.path.abspath(out_dir),
+            tags = (
+                ("low", "high")
+                if args.att_softmax == "both"
+                else (args.att_softmax,)
             )
-            if os.path.isfile(p):
-                print(
-                    f"  {p}  {os.path.getsize(p) / (1024**3):.2f} GiB",
-                    flush=True,
+            for tag in tags:
+                p = encoded_layer_pkl(
+                    args.dataset,
+                    "att",
+                    layer,
+                    encoded_dir=os.path.abspath(out_dir),
+                    att_tag=tag,
                 )
+                if os.path.isfile(p):
+                    print(
+                        f"  {p}  {os.path.getsize(p) / (1024**3):.2f} GiB",
+                        flush=True,
+                    )
     return 0
 
 

@@ -31,44 +31,103 @@ class ThorModelEncoder:
             self.encode_pooler()
             self.encode_cls()
             
-    def encode_att(self, layer:int):
+    def encode_att(self, layer: int, *, key_scale=None, encode_rest=True):
+        """Encode Attention tiles.
+
+        KEY bake uses Softmax ``δ2`` via ``key_scale`` (or ``_k_key_encode_scale_fn``).
+        Pass ``encode_rest=False`` to refresh KEY only (Q/V/W_O/LN1 kept).
+        """
         sftmx_key_scale = getattr(self, "_k_key_encode_scale_fn", None)
-        for qkv in ['query', 'key', 'value']:
-            if qkv == 'key':
-                if sftmx_key_scale is not None:
-                    sftmx_scale = float(sftmx_key_scale(layer))
-                else:
-                    # Fallback: 1/(√d·THOR_INPUT_SCALE·δ1·δ2); δ2=4 on L2 else 2.
-                    sftmx_scale = 1 / 256.0 if layer != 2 else 1 / 512.0
-            else: 
-                sftmx_scale = 1
+        if key_scale is not None:
+            key_s = float(key_scale)
+        elif sftmx_key_scale is not None:
+            key_s = float(sftmx_key_scale(layer))
+        else:
+            # Fallback: 1/(√d·THOR_INPUT_SCALE·δ1·δ2); δ2=4 on L2 else 2.
+            key_s = 1 / 256.0 if layer != 2 else 1 / 512.0
+
+        qkv_list = ("key",) if not encode_rest else ("query", "key", "value")
+        for qkv in qkv_list:
+            sftmx_scale = key_s if qkv == "key" else 1.0
             # Weights @ bts land (15); bias = W + old Δ (was 21/22 → Δ+1).
-            self.weights_pt[f'bert.encoder.layer.{layer}.attention.self.{qkv}.weight'] = self._encode_w_qkv(
-                self.weights_m[f'bert.encoder.layer.{layer}.attention.self.{qkv}.weight'].cpu().numpy(),level=15, scale=sftmx_scale
-                )
-            self.weights_pt[f'bert.encoder.layer.{layer}.attention.self.{qkv}.bias'] = self._encode_b(
-                self.weights_m[f'bert.encoder.layer.{layer}.attention.self.{qkv}.bias'].cpu().numpy(),level=16,
-                n_blocks = self.n_heads, n_out = 64, scale=sftmx_scale
-                )
-        
+            self.weights_pt[
+                f"bert.encoder.layer.{layer}.attention.self.{qkv}.weight"
+            ] = self._encode_w_qkv(
+                self.weights_m[
+                    f"bert.encoder.layer.{layer}.attention.self.{qkv}.weight"
+                ]
+                .cpu()
+                .numpy(),
+                level=15,
+                scale=sftmx_scale,
+            )
+            self.weights_pt[
+                f"bert.encoder.layer.{layer}.attention.self.{qkv}.bias"
+            ] = self._encode_b(
+                self.weights_m[
+                    f"bert.encoder.layer.{layer}.attention.self.{qkv}.bias"
+                ]
+                .cpu()
+                .numpy(),
+                level=16,
+                n_blocks=self.n_heads,
+                n_out=64,
+                scale=sftmx_scale,
+            )
+
+        if not encode_rest:
+            return
+
         # W_O was 18/20 (Δ+2) → 15/17
-        self.weights_pt[f'bert.encoder.layer.{layer}.attention.output.dense.weight'] = self._encode_w_att(
-            self.weights_m[f'bert.encoder.layer.{layer}.attention.output.dense.weight'].cpu().numpy(), level=15,
-            n_in = 64, n_out = 128, b_shape=(128, 64)
-            )
-        self.weights_pt[f'bert.encoder.layer.{layer}.attention.output.dense.bias'] = self._encode_b(
-            self.weights_m[f'bert.encoder.layer.{layer}.attention.output.dense.bias'].cpu().numpy(), level=17,
-            n_blocks = 6, n_out = 128
-            )
-        self.weights_pt[f'bert.encoder.layer.{layer}.attention.output.LayerNorm.weight'] = self._encode_b(
-            self.weights_m[f'bert.encoder.layer.{layer}.attention.output.LayerNorm.weight'].cpu().numpy(), 
-            n_blocks = 6, n_out = 128, level=15
-            )
-        #This level should be changed
-        self.weights_pt[f'bert.encoder.layer.{layer}.attention.output.LayerNorm.bias'] = self._encode_b(
-            self.weights_m[f'bert.encoder.layer.{layer}.attention.output.LayerNorm.bias'].cpu().numpy(), 
-            n_blocks = 6, n_out = 128, level=15
-            )
+        self.weights_pt[
+            f"bert.encoder.layer.{layer}.attention.output.dense.weight"
+        ] = self._encode_w_att(
+            self.weights_m[
+                f"bert.encoder.layer.{layer}.attention.output.dense.weight"
+            ]
+            .cpu()
+            .numpy(),
+            level=15,
+            n_in=64,
+            n_out=128,
+            b_shape=(128, 64),
+        )
+        self.weights_pt[
+            f"bert.encoder.layer.{layer}.attention.output.dense.bias"
+        ] = self._encode_b(
+            self.weights_m[
+                f"bert.encoder.layer.{layer}.attention.output.dense.bias"
+            ]
+            .cpu()
+            .numpy(),
+            level=17,
+            n_blocks=6,
+            n_out=128,
+        )
+        self.weights_pt[
+            f"bert.encoder.layer.{layer}.attention.output.LayerNorm.weight"
+        ] = self._encode_b(
+            self.weights_m[
+                f"bert.encoder.layer.{layer}.attention.output.LayerNorm.weight"
+            ]
+            .cpu()
+            .numpy(),
+            n_blocks=6,
+            n_out=128,
+            level=15,
+        )
+        self.weights_pt[
+            f"bert.encoder.layer.{layer}.attention.output.LayerNorm.bias"
+        ] = self._encode_b(
+            self.weights_m[
+                f"bert.encoder.layer.{layer}.attention.output.LayerNorm.bias"
+            ]
+            .cpu()
+            .numpy(),
+            n_blocks=6,
+            n_out=128,
+            level=15,
+        )
     
     def encode_ff(self, layer:int, *, fc1_scale=None, encode_rest=True):
         # FC1: high GeLU bakes 1/C (t=x/C); low/direct uses scale=1 (Cheb on x).
