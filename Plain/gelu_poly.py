@@ -283,11 +283,11 @@ from softmax_poly import k_key_encode_scale, score_hf_decode_bake  # noqa: F401
 
 
 def gelu_ff1_encode_scale(layer_idx: int, level: int = 1) -> float:
-    """FC1 W/bias encode scale for GeLU ``level`` (0=low, 1=high, 3=original).
+    """FC1 W/bias encode scale for GeLU ``level`` (0=low, 1=high, 2=original).
 
     high：``1/C``（复合 Cheb 在 ``t=x/C``）；low / original：``1``（直接 Cheb 在 ``x``）。
     """
-    if int(level) in (0, 3):
+    if int(level) in (0, 2):
         return 1.0
     return 1.0 / gelu_scale_for_layer(layer_idx)
 

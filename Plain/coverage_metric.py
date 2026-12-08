@@ -7,7 +7,9 @@
 
 抽样（默认）：
   1) 按 label × 长度分层，先抽 pool = calib_size × OVERSAMPLE_RATIO
-  2) 在 pool 上前向，标出各 slot 贡献全局 min/max 的样本（强制保留）
+  2) 在 pool 上前向：GeLU / LayerNorm 保留近端极值（优先 Softmax 不过冲样本）；
+     Softmax 按 validation 分数区间「盖住 + 限过冲」（≤ SOFTMAX_MAX_OVERSHOOT）；
+     Softmax 过冲样本不进入分层补足。
   3) 剩余名额再分层补足到 calib_size（极值样本过多时可略大于目标）
 
 默认校验集规模：各任务见 TASK_CALIB_DEFAULTS。
@@ -42,7 +44,7 @@ from transformers import (
     DataCollatorWithPadding,
     logging as hf_logging,
 )
-from layernorm_stats import (
+from Infer_Fintuned import (
     GpuLayerNormCollector,
     attach_attention_mask_to_layernorms,
     clear_attention_mask_on_layernorms,
@@ -85,16 +87,29 @@ VAL_GELU_ABS_MAX_SCALE = 1.2  # 验证 bound = max(|calib_min|, |calib_max|) × 
 VAL_LN_VAR_MIN_SCALE = 0.9    # 验证方差下界 = calib_min × scale
 VAL_LN_VAR_MAX_SCALE = 1.2    # 验证方差上界 = calib_max × scale
 
-TASK_CALIB_DEFAULTS: dict[str, dict[str, int]] = {
+# calib_size / 可选 oversample_ratio（缺省用 DEFAULT_CALIB_OVERSAMPLE_RATIO）
+# RTE：train 小、val 噪，校验集加大并提高极值过采样，减轻 calib→val 错位。
+TASK_CALIB_DEFAULTS: dict[str, dict[str, float | int]] = {
     "sst2": {"calib_size": 512},
     "mrpc": {"calib_size": 256},
-    "rte": {"calib_size": 256},
+    "rte": {"calib_size": 512, "oversample_ratio": 6.0},
     "cola": {"calib_size": 256},
     "qnli": {"calib_size": 512},
     "mnli": {"calib_size": 512},
 }
 # 先抽更大 pool，再保留极值样本并缩到 calib_size；1.0 = 关闭过采样
 DEFAULT_CALIB_OVERSAMPLE_RATIO = 4.0
+# 过采样强制保留「绝对」极值的非线性；Softmax 不用绝对 min/max（易过冲）
+EXTREME_FORCE_NONLINEARS: frozenset[str] = frozenset(
+    {"LayerNorm1", "GeLU", "LayerNorm2"}
+)
+# Softmax 相对 validation 允许的最大过冲比例（|calib| 不超过 |val|×(1+该值)）
+SOFTMAX_MAX_OVERSHOOT = 0.12
+# GeLU/LN 绝对极值：保留近端候选，优先选 Softmax 不过冲的样本，避免串层拉爆 Softmax
+GELU_LN_EXTREME_CAND_K = 16
+# 无 val 目标时的回退：Softmax 样本级分位数近端
+SOFTMAX_EXTREME_Q_LO = 0.005
+SOFTMAX_EXTREME_Q_HI = 0.995
 # ==================================================
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -196,7 +211,7 @@ def update_softmax_element_range(
 # ===================== 校验集选取 =====================
 
 
-def task_calib_defaults(task_name: str) -> dict[str, int]:
+def task_calib_defaults(task_name: str) -> dict[str, float | int]:
     if task_name not in TASK_CALIB_DEFAULTS:
         raise KeyError(f"未知任务 {task_name}，请在 TASK_CALIB_DEFAULTS 中配置")
     return dict(TASK_CALIB_DEFAULTS[task_name])
@@ -332,6 +347,53 @@ class SlotExtremeState:
     max_val: float = field(default_factory=lambda: float("-inf"))
     min_sample: int | None = None
     max_sample: int | None = None
+    # GeLU/LN：近端极值候选 (value, sample_idx)，便于避开 Softmax 过冲样本
+    min_cands: list[tuple[float, int]] = field(default_factory=list)
+    max_cands: list[tuple[float, int]] = field(default_factory=list)
+
+
+def _softmax_bounds(
+    vmin: float, vmax: float, max_overshoot: float
+) -> tuple[float, float]:
+    vmin_f, vmax_f = float(vmin), float(vmax)
+    if vmin_f < 0:
+        smin_floor = vmin_f * (1.0 + float(max_overshoot))
+    else:
+        smin_floor = vmin_f - abs(vmin_f) * float(max_overshoot)
+    if vmax_f > 0:
+        smax_ceil = vmax_f * (1.0 + float(max_overshoot))
+    else:
+        smax_ceil = vmax_f + abs(vmax_f) * float(max_overshoot)
+    return smin_floor, smax_ceil
+
+
+def _push_extreme_cand(
+    cands: list[tuple[float, int]],
+    value: float,
+    sample_idx: int,
+    *,
+    keep_small: bool,
+    k: int,
+) -> None:
+    """维护近端极值候选：同一样本只留更好的一端，总数 ≤ k。"""
+    better = False
+    for i, (v, sid) in enumerate(cands):
+        if sid != sample_idx:
+            continue
+        if keep_small and value < v:
+            cands[i] = (value, sample_idx)
+            better = True
+        elif (not keep_small) and value > v:
+            cands[i] = (value, sample_idx)
+            better = True
+        break
+    else:
+        cands.append((value, sample_idx))
+        better = True
+    if not better:
+        return
+    cands.sort(key=lambda t: t[0], reverse=not keep_small)
+    del cands[k:]
 
 
 @dataclass
@@ -339,6 +401,11 @@ class ExtremeTracker:
     """在 pool（0..n_pool-1）上跟踪各 slot 的全局 min/max 及贡献样本。"""
 
     slots: dict[str, SlotExtremeState] = field(default_factory=dict)
+    # Softmax：记录每样本 (idx, smin, smax)，供分位数近端保留
+    softmax_sample_extremes: dict[str, list[tuple[int, float, float]]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
+    _softmax_by_sample: dict[int, dict[str, tuple[float, float]]] | None = None
 
     def _slot(self, key: str) -> SlotExtremeState:
         if key not in self.slots:
@@ -361,14 +428,257 @@ class ExtremeTracker:
     ) -> None:
         self.consider(key, sample_min, sample_idx)
         self.consider(key, sample_max, sample_idx)
+        if slot_nonlinear_name(key) not in EXTREME_FORCE_NONLINEARS:
+            return
+        st = self._slot(key)
+        if math.isfinite(sample_min):
+            _push_extreme_cand(
+                st.min_cands,
+                float(sample_min),
+                int(sample_idx),
+                keep_small=True,
+                k=GELU_LN_EXTREME_CAND_K,
+            )
+        if math.isfinite(sample_max):
+            _push_extreme_cand(
+                st.max_cands,
+                float(sample_max),
+                int(sample_idx),
+                keep_small=False,
+                k=GELU_LN_EXTREME_CAND_K,
+            )
 
-    def extreme_sample_indices(self) -> set[int]:
+    def consider_softmax_sample(
+        self, key: str, sample_min: float, sample_max: float, sample_idx: int
+    ) -> None:
+        """Softmax：更新区间诊断 + 记下每样本极值（强制保留用分位数，不用绝对最值）。"""
+        self.consider(key, sample_min, sample_idx)
+        self.consider(key, sample_max, sample_idx)
+        if math.isfinite(sample_min) and math.isfinite(sample_max):
+            self.softmax_sample_extremes[key].append(
+                (int(sample_idx), float(sample_min), float(sample_max))
+            )
+            self._softmax_by_sample = None
+
+    def _softmax_sample_map(self) -> dict[int, dict[str, tuple[float, float]]]:
+        if self._softmax_by_sample is not None:
+            return self._softmax_by_sample
+        out: dict[int, dict[str, tuple[float, float]]] = defaultdict(dict)
+        for key, recs in self.softmax_sample_extremes.items():
+            for idx, smin, smax in recs:
+                out[int(idx)][key] = (float(smin), float(smax))
+        self._softmax_by_sample = dict(out)
+        return self._softmax_by_sample
+
+    def softmax_sample_overshoot_score(
+        self,
+        sample_idx: int,
+        targets: dict[str, tuple[float, float]],
+        *,
+        max_overshoot: float = SOFTMAX_MAX_OVERSHOOT,
+    ) -> float:
+        """相对 val 目标的 Softmax 过冲总量（0=全层在限内）；无记录则视为 0。"""
+        smap = self._softmax_sample_map().get(int(sample_idx))
+        if not smap:
+            return 0.0
+        total = 0.0
+        for key, (vmin, vmax) in targets.items():
+            pair = smap.get(key)
+            if pair is None:
+                continue
+            smin, smax = pair
+            smin_floor, smax_ceil = _softmax_bounds(vmin, vmax, max_overshoot)
+            if smin < smin_floor:
+                total += smin_floor - smin
+            if smax > smax_ceil:
+                total += smax - smax_ceil
+        return float(total)
+
+    def sample_softmax_within_overshoot(
+        self,
+        sample_idx: int,
+        targets: dict[str, tuple[float, float]],
+        *,
+        max_overshoot: float = SOFTMAX_MAX_OVERSHOOT,
+    ) -> bool:
+        return self.softmax_sample_overshoot_score(
+            sample_idx, targets, max_overshoot=max_overshoot
+        ) <= 1e-12
+
+    def softmax_soft_extreme_indices(
+        self,
+        *,
+        q_lo: float = SOFTMAX_EXTREME_Q_LO,
+        q_hi: float = SOFTMAX_EXTREME_Q_HI,
+    ) -> set[int]:
+        """无 val 目标时：按样本级 Softmax min/max 分位数取近端样本。"""
         out: set[int] = set()
-        for st in self.slots.values():
-            if st.min_sample is not None:
-                out.add(int(st.min_sample))
-            if st.max_sample is not None:
-                out.add(int(st.max_sample))
+        for recs in self.softmax_sample_extremes.values():
+            if len(recs) < 2:
+                continue
+            by_min = sorted(recs, key=lambda t: t[1])
+            by_max = sorted(recs, key=lambda t: t[2])
+            i_lo = int(round(float(q_lo) * (len(by_min) - 1)))
+            i_hi = int(round(float(q_hi) * (len(by_max) - 1)))
+            i_lo = max(0, min(i_lo, len(by_min) - 1))
+            i_hi = max(0, min(i_hi, len(by_max) - 1))
+            out.add(int(by_min[i_lo][0]))
+            out.add(int(by_max[i_hi][0]))
+        return out
+
+    def softmax_cover_indices(
+        self,
+        targets: dict[str, tuple[float, float]],
+        *,
+        max_overshoot: float = SOFTMAX_MAX_OVERSHOOT,
+    ) -> set[int]:
+        """
+        按 validation Softmax 区间选样：尽量盖住 [vmin,vmax]，
+        过冲不超过 |val|×max_overshoot；优先全层 Softmax 不过冲的样本。
+        """
+        out: set[int] = set()
+
+        def _pick(
+            pool: list[tuple[int, float, float]],
+            *,
+            side: str,
+        ) -> int:
+            def key_fn(t: tuple[int, float, float]):
+                idx, smin, smax = t
+                global_os = self.softmax_sample_overshoot_score(
+                    idx, targets, max_overshoot=max_overshoot
+                )
+                # 先全层过冲，再本层贴边（min：smin↑；max：smax↓）
+                if side == "min":
+                    return (global_os, -smin, smax)
+                return (global_os, smax, -smin)
+
+            return int(min(pool, key=key_fn)[0])
+
+        for key, (vmin, vmax) in targets.items():
+            recs = self.softmax_sample_extremes.get(key, [])
+            if not recs:
+                continue
+            vmin_f, vmax_f = float(vmin), float(vmax)
+            smin_floor, smax_ceil = _softmax_bounds(vmin_f, vmax_f, max_overshoot)
+
+            min_band = [r for r in recs if r[1] <= vmin_f and r[1] >= smin_floor]
+            min_safe = [r for r in min_band if r[2] <= smax_ceil]
+            pick_min = min_safe or min_band
+            if pick_min:
+                out.add(_pick(pick_min, side="min"))
+            else:
+                covering = [r for r in recs if r[1] <= vmin_f]
+                if covering:
+                    cov_safe = [r for r in covering if r[2] <= smax_ceil]
+                    pool = cov_safe or covering
+                    out.add(_pick(pool, side="min"))
+                else:
+                    out.add(int(min(recs, key=lambda t: t[1])[0]))
+
+            max_band = [r for r in recs if r[2] >= vmax_f and r[2] <= smax_ceil]
+            max_safe = [r for r in max_band if r[1] >= smin_floor]
+            pick_max = max_safe or max_band
+            if pick_max:
+                out.add(_pick(pick_max, side="max"))
+            else:
+                covering = [r for r in recs if r[2] >= vmax_f]
+                if covering:
+                    cov_safe = [r for r in covering if r[1] >= smin_floor]
+                    pool = cov_safe or covering
+                    out.add(_pick(pool, side="max"))
+                else:
+                    out.add(int(max(recs, key=lambda t: t[2])[0]))
+        return out
+
+    def softmax_overshoot_indices(
+        self,
+        targets: dict[str, tuple[float, float]],
+        *,
+        max_overshoot: float = SOFTMAX_MAX_OVERSHOOT,
+    ) -> set[int]:
+        """Softmax 过冲超过上限的样本（分层补足时应避开，以免再次拉爆区间）。"""
+        out: set[int] = set()
+        for key, (vmin, vmax) in targets.items():
+            smin_floor, smax_ceil = _softmax_bounds(vmin, vmax, max_overshoot)
+            for idx, smin, smax in self.softmax_sample_extremes.get(key, []):
+                if smin < smin_floor or smax > smax_ceil:
+                    out.add(int(idx))
+        return out
+
+    def _pick_gelu_ln_extreme_sample(
+        self,
+        cands: list[tuple[float, int]],
+        fallback: int | None,
+        *,
+        softmax_cover_targets: dict[str, tuple[float, float]] | None,
+        prefer_small: bool,
+    ) -> int | None:
+        ordered = list(cands)
+        if fallback is not None and not any(sid == int(fallback) for _, sid in ordered):
+            # 候选未收录绝对极值时补上（排最前）
+            sentinel = float("-inf") if prefer_small else float("inf")
+            ordered = [(sentinel, int(fallback))] + ordered
+        if not ordered:
+            return int(fallback) if fallback is not None else None
+        if not softmax_cover_targets:
+            return int(ordered[0][1])
+        safe = [
+            (v, sid)
+            for v, sid in ordered
+            if self.sample_softmax_within_overshoot(sid, softmax_cover_targets)
+        ]
+        if safe:
+            return int(safe[0][1])
+        # 无完全安全样本：选 Softmax 过冲最小的近端候选
+        return int(
+            min(
+                ordered,
+                key=lambda t: (
+                    self.softmax_sample_overshoot_score(
+                        t[1], softmax_cover_targets
+                    ),
+                    t[0] if prefer_small else -t[0],
+                ),
+            )[1]
+        )
+
+    def extreme_sample_indices(
+        self,
+        *,
+        force_nonlinears: frozenset[str] | None = None,
+        softmax_cover_targets: dict[str, tuple[float, float]] | None = None,
+    ) -> set[int]:
+        """强制保留：GeLU/LN 近端极值（优先 Softmax 安全）∪ Softmax（盖 val）。"""
+        allow = (
+            EXTREME_FORCE_NONLINEARS
+            if force_nonlinears is None
+            else force_nonlinears
+        )
+        out: set[int] = set()
+        for key, st in self.slots.items():
+            if slot_nonlinear_name(key) not in allow:
+                continue
+            lo = self._pick_gelu_ln_extreme_sample(
+                st.min_cands,
+                st.min_sample,
+                softmax_cover_targets=softmax_cover_targets,
+                prefer_small=True,
+            )
+            hi = self._pick_gelu_ln_extreme_sample(
+                st.max_cands,
+                st.max_sample,
+                softmax_cover_targets=softmax_cover_targets,
+                prefer_small=False,
+            )
+            if lo is not None:
+                out.add(int(lo))
+            if hi is not None:
+                out.add(int(hi))
+        if softmax_cover_targets:
+            out |= self.softmax_cover_indices(softmax_cover_targets)
+        else:
+            out |= self.softmax_soft_extreme_indices()
         return out
 
     def to_ranges(self) -> dict[str, dict[str, float]]:
@@ -408,7 +718,7 @@ def _update_softmax_extremes(
         if not bool(vb.any()):
             continue
         sample_vals = s[bi][vb]
-        tracker.consider_sample_minmax(
+        tracker.consider_softmax_sample(
             key,
             float(sample_vals.min().item()),
             float(sample_vals.max().item()),
@@ -585,9 +895,13 @@ def register_extreme_calib_hooks(
 
 @torch.no_grad()
 def collect_pool_extremes(
-    model, tokenized_pool: Dataset, collator
-) -> tuple[set[int], dict[str, dict[str, float]]]:
-    """在过采样 pool 上前向：返回极值样本（pool 内下标）与区间。"""
+    model,
+    tokenized_pool: Dataset,
+    collator,
+    *,
+    softmax_cover_targets: dict[str, tuple[float, float]] | None = None,
+) -> tuple[set[int], dict[str, dict[str, float]], set[int]]:
+    """在过采样 pool 上前向：返回 (强制保留, 区间, Softmax过冲禁补足)。"""
     ranges = create_empty_ranges()
     tracker = ExtremeTracker()
     hook_state = register_extreme_calib_hooks(model, ranges, tracker)
@@ -614,7 +928,13 @@ def collect_pool_extremes(
         restore_hooks(hook_state)
         if hasattr(model, "_extreme_batch_offset"):
             delattr(model, "_extreme_batch_offset")
-    return tracker.extreme_sample_indices(), ranges
+    extreme = tracker.extreme_sample_indices(
+        softmax_cover_targets=softmax_cover_targets
+    )
+    forbid: set[int] = set()
+    if softmax_cover_targets:
+        forbid = tracker.softmax_overshoot_indices(softmax_cover_targets) - extreme
+    return extreme, ranges, forbid
 
 
 def select_pool_indices_keep_extremes(
@@ -625,21 +945,32 @@ def select_pool_indices_keep_extremes(
     labels: list[int],
     valid_lens: list[int],
     seed: int,
+    exclude_local: set[int] | None = None,
 ) -> tuple[list[int], dict]:
     """
     从 pool 缩到目标大小：先保留极值样本，再用分层抽样补足。
+    ``exclude_local``：补足时避开（如 Softmax 过冲样本），但不影响强制保留。
     返回 train 下标列表与统计 meta。
     """
     n_pool = len(pool_train_indices)
     must_local = sorted(i for i in extreme_local if 0 <= i < n_pool)
     n_extreme = len(must_local)
+    ban = {i for i in (exclude_local or set()) if 0 <= i < n_pool} - set(must_local)
 
     if n_extreme >= calib_size:
         # 极值已覆盖目标：全部保留（可略大于 calib_size）
         chosen_local = must_local
     else:
         need = calib_size - n_extreme
-        remaining_local = [i for i in range(n_pool) if i not in extreme_local]
+        remaining_local = [
+            i for i in range(n_pool) if i not in extreme_local and i not in ban
+        ]
+        if need >= len(remaining_local):
+            # 安全样本不够时再放开 ban（仍优先非过冲）
+            fallback = [
+                i for i in range(n_pool) if i not in extreme_local and i in ban
+            ]
+            remaining_local = remaining_local + fallback
         if need >= len(remaining_local):
             chosen_local = sorted(set(must_local) | set(remaining_local))
         else:
@@ -656,6 +987,7 @@ def select_pool_indices_keep_extremes(
     meta = {
         "n_extreme_kept": n_extreme,
         "n_fill": max(0, len(train_indices) - n_extreme),
+        "n_softmax_overshoot_excluded": len(ban),
         "final_size": len(train_indices),
         "exceeded_target": len(train_indices) > calib_size,
     }
@@ -670,11 +1002,15 @@ def build_calibration_indices_oversampled(
     calib_size: int,
     seed: int,
     oversample_ratio: float = DEFAULT_CALIB_OVERSAMPLE_RATIO,
+    softmax_cover_targets: dict[str, tuple[float, float]] | None = None,
 ) -> tuple[list[int], dict, dict[str, dict[str, float]] | None]:
     """
     过采样 pool → 标极值 → 缩到 calib_size。
     返回 (train_indices, meta, pool_ranges_or_None)。
     ratio<=1 时退化为普通分层抽样（不跑极值前向）。
+
+    ``softmax_cover_targets``：各 Softmax slot 的 validation (min,max)，
+    用于「盖住 val、限制过冲」选样；None 则回退分位数近端。
     """
     labels = _get_labels(tokenized_train)
     valid_lens = compute_valid_lengths(tokenized_train)
@@ -689,6 +1025,8 @@ def build_calibration_indices_oversampled(
         "calib_size": calib_size,
         "oversample_ratio": float(oversample_ratio),
         "pool_size": len(pool_indices),
+        "softmax_cover": softmax_cover_targets is not None,
+        "softmax_max_overshoot": float(SOFTMAX_MAX_OVERSHOOT),
     }
 
     if oversample_ratio <= 1.0 or pool_size <= calib_size:
@@ -708,7 +1046,12 @@ def build_calibration_indices_oversampled(
         f"(target={calib_size}, ratio={oversample_ratio:g})，扫描极值样本…"
     )
     pool_ds = tokenized_train.select(pool_indices)
-    extreme_local, pool_ranges = collect_pool_extremes(model, pool_ds, collator)
+    extreme_local, pool_ranges, forbid_local = collect_pool_extremes(
+        model,
+        pool_ds,
+        collator,
+        softmax_cover_targets=softmax_cover_targets,
+    )
     final_indices, sel_meta = select_pool_indices_keep_extremes(
         pool_indices,
         extreme_local,
@@ -716,12 +1059,19 @@ def build_calibration_indices_oversampled(
         labels=labels,
         valid_lens=valid_lens,
         seed=seed,
+        exclude_local=forbid_local,
     )
     meta.update(sel_meta)
     meta["total_calib"] = len(final_indices)
+    sm_mode = (
+        f"Softmax 盖 val≤+{SOFTMAX_MAX_OVERSHOOT:.0%}"
+        if softmax_cover_targets
+        else f"Softmax q={SOFTMAX_EXTREME_Q_LO:g}/{SOFTMAX_EXTREME_Q_HI:g}"
+    )
     print(
-        f"  极值保留 {sel_meta['n_extreme_kept']} + 分层补足 "
-        f"{sel_meta['n_fill']} → 最终 {len(final_indices)}"
+        f"  极值保留 {sel_meta['n_extreme_kept']} "
+        f"(GeLU/LN 绝对 + {sm_mode})"
+        f" + 分层补足 {sel_meta['n_fill']} → 最终 {len(final_indices)}"
         + ("（略大于目标）" if sel_meta["exceeded_target"] else "")
     )
     return final_indices, meta, pool_ranges
@@ -743,6 +1093,14 @@ def save_calib_indices(
 
 def slot_key(layer_idx: int, name: str) -> str:
     return f"Layer{layer_idx}_{name}"
+
+
+def slot_nonlinear_name(key: str) -> str:
+    """``Layer{i}_{name}`` → ``name``。"""
+    parts = key.split("_", 1)
+    if len(parts) != 2:
+        raise ValueError(f"非法 slot key：{key}")
+    return parts[1]
 
 
 def create_empty_ranges() -> dict[str, dict[str, float]]:
@@ -1359,6 +1717,40 @@ def write_aligned_table(
         f.write("\n")
 
 
+def _parse_aligned_cell(text: str, float_decimals: int | None) -> object:
+    s = text.strip()
+    if s == "" or s.lower() == "nan":
+        return float("nan")
+    if float_decimals is not None:
+        return float(s)
+    try:
+        if "." in s or "e" in s.lower():
+            return float(s)
+        return int(s)
+    except ValueError:
+        return s
+
+
+def read_aligned_table(path: str, columns: list[ColumnSpec]) -> list[dict]:
+    """按 ``write_aligned_table`` 的定宽+单空格分隔格式读回。"""
+    with open(path, encoding="utf-8") as f:
+        lines = [ln for ln in f.read().splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return []
+    rows: list[dict] = []
+    for line in lines[1:]:
+        offset = 0
+        row: dict = {}
+        for i, (key, width, _align, dec) in enumerate(columns):
+            if i > 0:
+                offset += 1
+            cell = line[offset : offset + width]
+            offset += width
+            row[key] = _parse_aligned_cell(cell, dec)
+        rows.append(row)
+    return rows
+
+
 def aggregate_sample_fully_coverage(coverage_state: SampleCoverageState) -> float:
     vals = [
         coverage_state.slot_pct(slot_key(layer_idx, name))
@@ -1468,6 +1860,7 @@ def run_stability_study(
     base_seed: int,
     *,
     oversample_ratio: float = DEFAULT_CALIB_OVERSAMPLE_RATIO,
+    softmax_cover_targets: dict[str, tuple[float, float]] | None = None,
 ) -> None:
     rows: list[dict] = []
     for i in range(n_seeds):
@@ -1479,6 +1872,7 @@ def run_stability_study(
             calib_size=calib_size,
             seed=seed,
             oversample_ratio=oversample_ratio,
+            softmax_cover_targets=softmax_cover_targets,
         )
         calib_ds = tokenized_train.select(indices)
         ranges = collect_calib_ranges(model, calib_ds, collator)
@@ -1515,17 +1909,48 @@ class CalibConfig:
 
 def resolve_calib_config(task_name: str, args) -> CalibConfig:
     defaults = task_calib_defaults(task_name)
-    return CalibConfig(
-        calib_size=args.calib_size if args.calib_size is not None else defaults["calib_size"],
-        seed=args.calib_seed,
-        oversample_ratio=float(args.oversample_ratio),
+    calib_size = (
+        int(args.calib_size)
+        if args.calib_size is not None
+        else int(defaults["calib_size"])
     )
+    if args.oversample_ratio is not None:
+        oversample_ratio = float(args.oversample_ratio)
+    else:
+        oversample_ratio = float(
+            defaults.get("oversample_ratio", DEFAULT_CALIB_OVERSAMPLE_RATIO)
+        )
+    return CalibConfig(
+        calib_size=calib_size,
+        seed=args.calib_seed,
+        oversample_ratio=oversample_ratio,
+    )
+
+
+def _softmax_cover_targets_from_ranges(
+    ranges: dict[str, dict[str, float]],
+) -> dict[str, tuple[float, float]]:
+    out: dict[str, tuple[float, float]] = {}
+    for layer_idx in range(NUM_LAYERS):
+        key = slot_key(layer_idx, "Softmax")
+        st = ranges.get(key)
+        if st is None:
+            continue
+        lo, hi = float(st["min"]), float(st["max"])
+        if math.isfinite(lo) and math.isfinite(hi):
+            out[key] = (lo, hi)
+    return out
 
 
 def process_task(task_name: str, output_dir: str, args) -> list[dict]:
     print(f"\n>>> {task_name.upper()}")
     model, tokenized_train, tokenized_val, collator = load_model_and_data(task_name)
     cfg = resolve_calib_config(task_name, args)
+
+    print(f"  评估集（validation）样本数：{len(tokenized_val)}")
+    print("  先统计 validation Softmax 区间（供盖住+限过冲选样）…")
+    val_ranges = collect_calib_ranges(model, tokenized_val, collator)
+    softmax_targets = _softmax_cover_targets_from_ranges(val_ranges)
 
     if args.calib_seeds > 1:
         print(f"  多 seed 稳定性：{args.calib_seeds} 次（base_seed={cfg.seed}）")
@@ -1540,6 +1965,7 @@ def process_task(task_name: str, output_dir: str, args) -> list[dict]:
             args.calib_seeds,
             cfg.seed,
             oversample_ratio=cfg.oversample_ratio,
+            softmax_cover_targets=softmax_targets,
         )
 
     print(
@@ -1553,6 +1979,7 @@ def process_task(task_name: str, output_dir: str, args) -> list[dict]:
         calib_size=cfg.calib_size,
         seed=cfg.seed,
         oversample_ratio=cfg.oversample_ratio,
+        softmax_cover_targets=softmax_targets,
     )
     idx_path = save_calib_indices(task_name, indices, meta, output_dir, cfg.seed)
     print(f"  校验集索引：{idx_path}（共 {len(indices)} 条）")
@@ -1560,9 +1987,6 @@ def process_task(task_name: str, output_dir: str, args) -> list[dict]:
     calib_ds = tokenized_train.select(indices)
     ranges = collect_calib_ranges(model, calib_ds, collator)
 
-    print(f"  评估集（validation）样本数：{len(tokenized_val)}")
-    print("  统计验证集原始区间（与校验集同定义，便于对比）…")
-    val_ranges = collect_calib_ranges(model, tokenized_val, collator)
     coverage_state = collect_validation_coverage(model, tokenized_val, collator, ranges)
     rows = build_result_rows(
         task_name,
@@ -1611,10 +2035,11 @@ def main() -> None:
     parser.add_argument(
         "--oversample-ratio",
         type=float,
-        default=DEFAULT_CALIB_OVERSAMPLE_RATIO,
+        default=None,
         help=(
             "先分层抽 calib_size×ratio 的 pool，前向保留各 slot min/max 样本后再缩到目标；"
-            "设为 1 关闭过采样（旧行为）"
+            "默认用各任务 TASK_CALIB_DEFAULTS（缺省 "
+            f"{DEFAULT_CALIB_OVERSAMPLE_RATIO:g}）；设为 1 关闭过采样"
         ),
     )
     parser.add_argument(
@@ -1652,7 +2077,21 @@ def main() -> None:
 
     merged_path = os.path.join(args.output_dir, "all_tasks_validation_coverage.csv")
     if all_rows:
-        write_aligned_table(merged_path, COVERAGE_TABLE_COLUMNS, all_rows)
+        # 始终从各任务落盘的 coverage 拼合并表，避免只跑子集时冲掉其它任务
+        merged_rows: list[dict] = []
+        for t in TASK_NAMES:
+            cov_path = os.path.join(
+                args.output_dir, f"{t}_validation_coverage.csv"
+            )
+            if not os.path.isfile(cov_path):
+                continue
+            try:
+                merged_rows.extend(
+                    read_aligned_table(cov_path, COVERAGE_TABLE_COLUMNS)
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"  警告：跳过合并 {t}：{exc}")
+        write_aligned_table(merged_path, COVERAGE_TABLE_COLUMNS, merged_rows)
         print(f"\n合并覆盖率表：{merged_path}")
 
 

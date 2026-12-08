@@ -5,23 +5,24 @@ eval_softmax 的 GPU 批量版：thor_softmax + aSOR 倒数。
   - 后续 δ2 轮：e0 = 上一轮 aSOR 结束时的 en / MAX_SEQ_LENGTH / 2（THOR 公式）
   - 停止：en ≥ 1−α **或** iters ≥ max_iters（二者同时限制）
   - 本文件独立维护：shift / δ2 / THOR 常量 / 多项式系数 / α / max_iters
-    （与 Plain/softmax_poly.py 解耦，方便调参；定稿后再同步回生产）
-  - min(σ)/max(σ)：calib∪validation 并集写入 sigma_out/{task}_sigma.json
-    （min 取更小、max 取更大；生产 softmax_poly 读该 JSON）
+    （与 Plain/softmax_poly.py 解耦；定稿后按档回写生产）
+  - shift / δ2 / aSOR max_iters 均为 task→{low,high}；用 SIGMA_LEVEL 或
+    --sigma-level 一键切换当前档（同时决定 σ JSON 后缀）
+  - min(σ)/max(σ)：写入 sigma_out/{task}_sigma_{low|high}.json
   - mnli / qnli：边 hook 边统计/评估（Streaming*Tracker），不缓存全部 attention scores
 
 用法（在 nolinear/ 下）：
   python3 eval_softmax_cuda.py                         # 默认 all：校验集+验证集
   python3 eval_softmax_cuda.py --eval-split validation # 仅验证集
   python3 eval_softmax_cuda.py --eval-split calib      # 仅校验集
-  python3 eval_softmax_cuda.py --recompute-sigma       # 两侧统计并集 → {task}_sigma.json
+  python3 eval_softmax_cuda.py --recompute-sigma       # → {task}_sigma_{level}.json
   python3 eval_softmax_cuda.py --sigma-only --recompute-sigma  # 仅统计
 
   --eval-split all：先 calib 再 validation，误差表每组两行（默认）
   --eval-split validation：官方 validation（可用 --samples 子采样）
   --eval-split calib：仅使用 coverage_metric 已写入的校验集索引 JSON
     （results/coverage_metrics/{task}_calib_indices_seed{seed}.json；禁止现场重建）
-  aSOR 用的 min(σ)：始终读并集 sigma_out/{task}_sigma.json
+  aSOR 用的 min(σ)：读 sigma_out/{task}_sigma_{level}.json
 """
 from __future__ import annotations
 
@@ -52,8 +53,10 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 # ===================== 配置（可独立修改；不读 softmax_poly）=====================
-TASK_NAMES = ["mrpc", "rte", "sst2", "cola", "qnli", "mnli"]
-# TASK_NAMES = ["qnli"]
+#TASK_NAMES = ["mrpc", "rte", "sst2", "cola", "qnli", "mnli"]
+TASK_NAMES = ["rte"]
+SIGMA_LEVEL = "low"  # "low" | "high"
+
 LOCAL_DATA_ROOT = "../glue_datasets/"
 FINETUNED_MODEL_ROOT = "../finetuned_weight/"
 
@@ -110,53 +113,114 @@ THOR_EXP_POLY_COEFFS: list[float] = [
     ]
 ]
 
-# per-task × 12 层：exp shift / delta2
-LAYER_EXP_SHIFT_BY_TASK: dict[str, list[float]] = {
-    "mrpc": [
-        14, 18, 38.5, 19.5, 18.5, 18,
-        18, 19, 31, 30, 28, 27,
-    ],
-    "rte": [
-        16, 26, 38, 26.5, 18.5, 18,
-        17, 25, 26, 26, 17.5, 16.5,
-    ],
-    "sst2": [
-        13.5, 15.5, 33.5, 22.5, 20, 19.5,
-        20.5, 20.5, 22, 22, 30, 23,
-    ],
-    "cola": [
-        12.5, 16, 31, 21, 15.5, 18,
-        16, 16, 20.5, 20.5, 23.5, 20,
-    ],
-    "qnli": [
-        16, 25, 44, 26, 25.5, 23.5,
-        17.5, 18, 27, 26.5, 25.5, 24,
-    ],
-    "mnli": [
-        16, 26.5, 44, 26.5, 24.5, 24,
-        24.5, 24, 27, 28, 28.5, 26,
-    ],
+
+def _normalize_sigma_level(level: str) -> str:
+    key = str(level).strip().lower()
+    if key not in ("low", "high"):
+        raise ValueError(f"sigma level 须为 low/high，得到 {level!r}")
+    return key
+
+
+JSON_DIR = os.path.join(_SCRIPT_DIR, "sigma_out")
+
+# (task, sigma_level) -> 12 层 min(σ)；load/recompute 后填充
+_MIN_SIGMA_CACHE: dict[tuple[str, str], list[float]] = {}
+
+# per-task × low/high × 12 层：exp shift / delta2
+LAYER_EXP_SHIFT_BY_TASK: dict[str, dict[str, list[float]]] = {
+    "mrpc": {
+        "low": [
+            14, 18, 38.5, 19.5, 18.5, 18,
+            18, 19, 24.5, 22.5, 19.5, 20.0,
+        ],
+        "high": [
+            14, 18, 38.5, 19.5, 18.5, 18,
+            18, 19, 31, 30, 28, 27,
+        ],
+    },
+    "rte": {
+        "low": [
+            16, 20, 38, 20, 18, 19,
+            19, 20, 19, 20, 18.5, 16.5,
+        ],
+        "high": [
+            16, 26, 38, 27, 25, 24,
+            25, 25, 26, 27, 25, 16.5,
+        ],
+    },
+    "sst2": {
+        "low": [
+            13.5, 15.5, 33.5, 18, 15.5, 16.5,
+            16.5, 16.5, 18.5, 16.5, 30, 15.5,
+        ],
+        "high": [
+            13.5, 15.5, 33.5, 22.5, 20, 19.5,
+            20.5, 20.5, 22, 22, 30, 23,
+        ],
+    },
+    "cola": {
+        "low": [
+            12.5, 16, 31, 17, 15.5, 16.5,
+            16, 16, 16.5, 15, 23.5, 14.5,
+        ],
+        "high": [
+            12.5, 16, 31, 21, 15.5, 18,
+            16, 16, 20.5, 20.5, 23.5, 20,
+        ],
+    },
+    "qnli": {
+        "low": [
+            16, 20.5, 44, 22, 20.5, 20.5,
+            17.5, 18, 23, 21, 22, 20,
+        ],
+        "high": [
+            16, 25, 44, 26, 25.5, 23.5,
+            17.5, 18, 27, 26.5, 25.5, 24,
+        ],
+    },
+    "mnli": {
+        "low": [
+            16, 21.5, 44, 22.5, 19.5, 19.5,
+            19, 19.5, 21, 21.5, 23.5, 17.5,
+        ],
+        "high": [
+            16, 26.5, 44, 26.5, 24.5, 24,
+            24.5, 24, 27, 28, 28.5, 26,
+        ],
+    },
 }
 
-LAYER_EXP_DIV_BY_TASK: dict[str, list[float]] = {
-    "mrpc": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
-    "rte": [2.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 2.0, 2.0],
-    "sst2": [2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
-    "cola": [2.0, 2.0, 4.0, 4.0, 2.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
-    "qnli": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
-    "mnli": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+LAYER_EXP_DIV_BY_TASK: dict[str, dict[str, list[float]]] = {
+    "mrpc": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "rte": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0],
+    },
+    "sst2": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 2.0],
+        "high": [2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "cola": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 2.0],
+        "high": [2.0, 2.0, 4.0, 4.0, 2.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "qnli": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "mnli": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+    },
 }
 
 # aSOR 调参：停在 en ≥ 1−α 或 iters ≥ max_iters（二者同时限制）
 # 第一次 e0 = minσ / SIGMA_E0_DIVISOR
-# 调完后把 max_iters 同步到 Plain/softmax_poly.py 的 high 档
+# 调完后把对应档 max_iters 同步到 Plain/softmax_poly.py
 DEFAULT_ASOR_MAX_ITERS = 20
-
-JSON_DIR = os.path.join(_SCRIPT_DIR, "sigma_out")
-
-# task -> 12 层 min(σ)；load/recompute 后填充，供同进程复用
-_MIN_SIGMA_CACHE: dict[str, list[float]] = {}
-
 
 _ASOR_ALPHA_ONES = [0.00001] * NUM_LAYERS
 LAYER_ASOR_ALPHA_SIGMA_BY_TASK: dict[str, list[float]] = {
@@ -170,61 +234,85 @@ LAYER_ASOR_ALPHA_SUM_SQ2_BY_TASK: dict[str, list[float]] = {
     t: list(_ASOR_ALPHA_ONES) for t in TASK_NUM_LABELS
 }
 
-LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK: dict[str, list[int]] = {
-    "mrpc": [5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-    "rte": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-    "sst2": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-
-    "cola": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-    "qnli": [6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-    "mnli": [7, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-
-    # "mrpc": [4, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4],
-    # "rte": [5, 4, 4, 4, 5, 5, 5, 4, 4, 4, 5, 5],
-    # "sst2": [5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 5, 4],
-
-    # "cola": [4, 5, 4, 4, 5, 4, 5, 5, 4, 4, 4, 4],
-    # "qnli": [5, 4, 6, 4, 4, 4, 5, 5, 4, 4, 4, 4],
-    # "mnli": [5, 4, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK: dict[str, dict[str, list[int]]] = {
+    "mrpc": {
+        "low": [4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6],
+        "high": [5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "rte": {
+        "low": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "sst2": {
+        "low": [4, 5, 4, 5, 5, 5, 5, 5, 6, 6, 5, 5],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "cola": {
+        "low": [4, 5, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "qnli": {
+        "low": [5, 6, 5, 6, 6, 6, 5, 5, 6, 6, 6, 6],
+        "high": [6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "mnli": {
+        "low": [5, 6, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+        "high": [7, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
 }
-LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK: dict[str, list[int]] = {
-    "mrpc": [7, 7, 6, 7, 7, 7, 7, 7, 6, 6, 6, 6],
-    "rte": [7, 6, 7, 6, 7, 7, 7, 6, 6, 6, 7, 7],
-    "sst2": [7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-
-    "cola": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
-    "qnli": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
-    "mnli": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
-
-    # "mrpc": [5, 5, 4, 5, 5, 5, 5, 5, 4, 4, 4, 4],
-    # "rte": [5, 4, 5, 4, 5, 5, 5, 4, 4, 4, 5, 5],
-    # "sst2": [5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 5, 4],
-
-    # "cola": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
-    # "qnli": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
-    # "mnli": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK: dict[str, dict[str, list[int]]] = {
+    "mrpc": {
+        "low": [5, 5, 4, 5, 5, 5, 5, 5, 6, 5, 5, 5],
+        "high": [7, 7, 6, 7, 7, 7, 7, 7, 6, 6, 6, 6],
+    },
+    "rte": {
+        "low": [5, 6, 5, 6, 5, 5, 6, 6, 5, 6, 6, 5],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "sst2": {
+        "low": [5, 5, 5, 6, 5, 5, 5, 5, 5, 5, 5, 5],
+        "high": [7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "cola": {
+        "low": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "high": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+    },
+    "qnli": {
+        "low": [5, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5, 5],
+        "high": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+    },
+    "mnli": {
+        "low": [5, 6, 5, 6, 5, 5, 5, 5, 5, 6, 6, 5],
+        "high": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+    },
 }
-LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK: dict[str, list[int]] = {
-    "mrpc": [0, 0, 6, 0, 0, 0, 0, 0, 6, 6, 6, 6],
-    "rte": [0, 7, 7, 7, 0, 0, 0, 7, 7, 7, 0, 0],
-    "sst2": [0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
-
-    "cola": [0, 0, 7, 7, 0, 7, 0, 0, 7, 7, 7, 7],
-    "qnli": [0, 7, 7, 7, 7, 7, 0, 0, 7, 7, 7, 7],
-    "mnli": [0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
-
-    # "mrpc": [0, 0, 5, 0, 0, 0, 0, 0, 5, 5, 5, 5],
-    # "rte": [0, 5, 5, 5, 0, 0, 0, 5, 5, 5, 0, 0],
-    # "sst2": [0, 0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
-
-    # "cola": [0, 0, 5, 5, 0, 5, 0, 0, 5, 5, 5, 5],
-    # "qnli": [0, 5, 5, 5, 5, 5, 0, 0, 5, 5, 5, 5],
-    # "mnli": [0, 5, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+# Σy² 第 2 轮：仅同档 δ2=4 的层非零
+LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK: dict[str, dict[str, list[int]]] = {
+    "mrpc": {
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "high": [0, 0, 6, 0, 0, 0, 0, 0, 6, 6, 6, 6],
+    },
+    "rte": {
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "high": [0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0],
+    },
+    "sst2": {
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        "high": [0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
+    },
+    "cola": {
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        "high": [0, 0, 7, 7, 0, 7, 0, 0, 7, 7, 7, 7],
+    },
+    "qnli": {
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "high": [0, 7, 7, 7, 7, 7, 0, 0, 7, 7, 7, 7],
+    },
+    "mnli": {
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "high": [0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+    },
 }
-now = "sst2"
-# LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[now]= [x-2  for x in LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[now]]
-# LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[now] = [x-2  for x in LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[now]]
-# LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[now] = [x-1  for x in LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[now]]
 LAYER_ENABLE = [True, True, True, True, True, True,
                 True, True, True, True, True, True]
 MAX_VECTORS_FOR_ERROR_EVAL: int | None = None
@@ -256,28 +344,38 @@ def task_num_labels(task_name: str) -> int:
     return TASK_NUM_LABELS[task_name]
 
 
-def layer_exp_shift_for_task(task_name: str) -> list[float]:
+def layer_exp_shift_for_task(
+    task_name: str, *, level: str | None = None
+) -> list[float]:
     if task_name not in LAYER_EXP_SHIFT_BY_TASK:
         raise KeyError(
             f"任务 {task_name} 未配置 LAYER_EXP_SHIFT_BY_TASK"
         )
-    shifts = LAYER_EXP_SHIFT_BY_TASK[task_name]
+    key = _normalize_sigma_level(level if level is not None else SIGMA_LEVEL)
+    if key not in LAYER_EXP_SHIFT_BY_TASK[task_name]:
+        raise KeyError(f"{task_name} LAYER_EXP_SHIFT 缺少档位 {key}")
+    shifts = LAYER_EXP_SHIFT_BY_TASK[task_name][key]
     if len(shifts) != NUM_LAYERS:
-        raise ValueError(f"{task_name} shift 长度应为 {NUM_LAYERS}")
+        raise ValueError(f"{task_name}/{key} shift 长度应为 {NUM_LAYERS}")
     return shifts
 
 
-def layer_exp_div_for_task(task_name: str) -> list[float]:
+def layer_exp_div_for_task(
+    task_name: str, *, level: str | None = None
+) -> list[float]:
     if task_name not in LAYER_EXP_DIV_BY_TASK:
         raise KeyError(
             f"任务 {task_name} 未配置 LAYER_EXP_DIV_BY_TASK"
         )
-    divs = LAYER_EXP_DIV_BY_TASK[task_name]
+    key = _normalize_sigma_level(level if level is not None else SIGMA_LEVEL)
+    if key not in LAYER_EXP_DIV_BY_TASK[task_name]:
+        raise KeyError(f"{task_name} LAYER_EXP_DIV 缺少档位 {key}")
+    divs = LAYER_EXP_DIV_BY_TASK[task_name][key]
     if len(divs) != NUM_LAYERS:
-        raise ValueError(f"{task_name} div 长度应为 {NUM_LAYERS}")
+        raise ValueError(f"{task_name}/{key} div 长度应为 {NUM_LAYERS}")
     for i, d in enumerate(divs):
         if d <= 0:
-            raise ValueError(f"{task_name} 层{i} div 须 > 0")
+            raise ValueError(f"{task_name}/{key} 层{i} div 须 > 0")
     return divs
 
 
@@ -330,53 +428,77 @@ def _validate_max_iters_list(
     return out
 
 
-def layer_asor_max_iters_sigma_for_task(task_name: str) -> list[int]:
+def layer_asor_max_iters_sigma_for_task(
+    task_name: str, *, level: str | None = None
+) -> list[int]:
     if task_name not in LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK:
         raise KeyError(f"任务 {task_name} 未配置 LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK")
+    key = _normalize_sigma_level(level if level is not None else SIGMA_LEVEL)
+    if key not in LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[task_name]:
+        raise KeyError(f"{task_name} ASOR_MAX_ITERS_SIGMA 缺少档位 {key}")
     return _validate_max_iters_list(
         task_name,
-        "asor_max_iters_sigma",
-        LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[task_name],
+        f"asor_max_iters_sigma/{key}",
+        LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[task_name][key],
     )
 
 
-def layer_asor_max_iters_sum_sq_for_task(task_name: str) -> list[int]:
+def layer_asor_max_iters_sum_sq_for_task(
+    task_name: str, *, level: str | None = None
+) -> list[int]:
     """Σy² 第 1 轮 max_iters。"""
     if task_name not in LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK:
         raise KeyError(f"任务 {task_name} 未配置 LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK")
+    key = _normalize_sigma_level(level if level is not None else SIGMA_LEVEL)
+    if key not in LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[task_name]:
+        raise KeyError(f"{task_name} ASOR_MAX_ITERS_SUM_SQ 缺少档位 {key}")
     return _validate_max_iters_list(
         task_name,
-        "asor_max_iters_sum_sq",
-        LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[task_name],
+        f"asor_max_iters_sum_sq/{key}",
+        LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[task_name][key],
     )
 
 
-def layer_asor_max_iters_sum_sq2_for_task(task_name: str) -> list[int]:
+def layer_asor_max_iters_sum_sq2_for_task(
+    task_name: str, *, level: str | None = None
+) -> list[int]:
     """Σy² 第 2 轮 max_iters（仅 d2=4 时使用；未用层允许 0）。"""
     if task_name not in LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK:
         raise KeyError(f"任务 {task_name} 未配置 LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK")
-    divs = layer_exp_div_for_task(task_name)
-    raw = LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[task_name]
+    key = _normalize_sigma_level(level if level is not None else SIGMA_LEVEL)
+    if key not in LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[task_name]:
+        raise KeyError(f"{task_name} ASOR_MAX_ITERS_SUM_SQ2 缺少档位 {key}")
+    divs = layer_exp_div_for_task(task_name, level=key)
+    raw = LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[task_name][key]
     if len(raw) != NUM_LAYERS:
-        raise ValueError(f"{task_name} asor_max_iters_sum_sq2 长度应为 {NUM_LAYERS}")
+        raise ValueError(
+            f"{task_name}/{key} asor_max_iters_sum_sq2 长度应为 {NUM_LAYERS}"
+        )
     out: list[int] = []
     for i, m in enumerate(raw):
         mi = int(m)
         n2 = _check_power_of_two("delta2", float(divs[i]))
         if n2 >= 2 and mi < 1:
             raise ValueError(
-                f"{task_name} 层{i} d2={divs[i]} 需第 2 轮 Σy²，"
+                f"{task_name}/{key} 层{i} d2={divs[i]} 需第 2 轮 Σy²，"
                 f"asor_max_iters_sum_sq2={m} 须 ≥ 1"
             )
         if mi < 0:
-            raise ValueError(f"{task_name} 层{i} asor_max_iters_sum_sq2={m} 须 ≥ 0")
+            raise ValueError(
+                f"{task_name}/{key} 层{i} asor_max_iters_sum_sq2={m} 须 ≥ 0"
+            )
         out.append(mi)
     return out
 
 
-
-def sigma_json_path(task_name: str, json_dir: str = JSON_DIR) -> str:
-    return os.path.join(json_dir, f"{task_name}_sigma.json")
+def sigma_json_path(
+    task_name: str,
+    json_dir: str = JSON_DIR,
+    *,
+    level: str = SIGMA_LEVEL,
+) -> str:
+    key = _normalize_sigma_level(level)
+    return os.path.join(json_dir, f"{task_name}_sigma_{key}.json")
 
 
 def _validate_min_sigma_list(task_name: str, values: list[float]) -> list[float]:
@@ -411,14 +533,17 @@ def save_min_sigma_json(
     *,
     max_sigma: list[float] | None = None,
     sources: list[str] | None = None,
+    level: str = SIGMA_LEVEL,
 ) -> str:
-    """写入并集 σ JSON {task}_sigma.json，并更新内存缓存。"""
+    """写入并集 σ JSON {task}_sigma_{low|high}.json，并更新内存缓存。"""
+    level_key = _normalize_sigma_level(level)
     min_sigma = _validate_min_sigma_list(task_name, min_sigma)
     os.makedirs(json_dir, exist_ok=True)
-    path = sigma_json_path(task_name, json_dir)
+    path = sigma_json_path(task_name, json_dir, level=level_key)
     src = list(sources) if sources is not None else ["validation", "calib"]
     payload: dict = {
         "task": task_name,
+        "sigma_level": level_key,
         "eval_split": "union",
         "sources": src,
         "min_sigma": min_sigma,
@@ -426,7 +551,7 @@ def save_min_sigma_json(
         "updated": datetime.now().isoformat(timespec="seconds"),
         "note": (
             "min_sigma/max_sigma 为 calib∪validation "
-            "（min 取更小、max 取更大）"
+            "（min 取更小、max 取更大）；与对应档 shift/δ2 配套"
         ),
     }
     if max_sigma is not None:
@@ -436,7 +561,7 @@ def save_min_sigma_json(
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    _MIN_SIGMA_CACHE[task_name] = list(min_sigma)
+    _MIN_SIGMA_CACHE[(task_name, level_key)] = list(min_sigma)
     return path
 
 
@@ -445,16 +570,20 @@ def load_min_sigma_from_json(
     json_dir: str = JSON_DIR,
     *,
     use_cache: bool = True,
+    level: str = SIGMA_LEVEL,
 ) -> tuple[list[float], str]:
     """读并集 min(σ)；优先内存缓存。返回 (min_sigma[12], source)。"""
-    if use_cache and task_name in _MIN_SIGMA_CACHE:
-        return list(_MIN_SIGMA_CACHE[task_name]), f"cache:{task_name}"
+    level_key = _normalize_sigma_level(level)
+    cache_key = (task_name, level_key)
+    if use_cache and cache_key in _MIN_SIGMA_CACHE:
+        return list(_MIN_SIGMA_CACHE[cache_key]), f"cache:{task_name}/{level_key}"
 
-    path = sigma_json_path(task_name, json_dir)
+    path = sigma_json_path(task_name, json_dir, level=level_key)
     if not os.path.isfile(path):
         raise FileNotFoundError(
             f"σ JSON 不存在：{path}；请先运行 "
-            "`python3 eval_softmax_cuda.py --recompute-sigma`"
+            "`python3 eval_softmax_cuda.py --recompute-sigma "
+            f"--sigma-level {level_key}`"
         )
     with open(path, encoding="utf-8") as f:
         payload = json.load(f)
@@ -466,15 +595,17 @@ def load_min_sigma_from_json(
     if "min_sigma" not in payload:
         raise KeyError(f"{path} 缺少 min_sigma 字段")
     min_sigma = _validate_min_sigma_list(task_name, payload["min_sigma"])
-    _MIN_SIGMA_CACHE[task_name] = list(min_sigma)
+    _MIN_SIGMA_CACHE[cache_key] = list(min_sigma)
     return list(min_sigma), path
 
 
 def clear_min_sigma_cache(task_name: str | None = None) -> None:
     if task_name is None:
         _MIN_SIGMA_CACHE.clear()
-    else:
-        _MIN_SIGMA_CACHE.pop(task_name, None)
+        return
+    for key in list(_MIN_SIGMA_CACHE):
+        if key[0] == task_name:
+            _MIN_SIGMA_CACHE.pop(key, None)
 
 
 def e0_sigma_from_min(min_sigma: float, divisor: float = SIGMA_E0_DIVISOR) -> float:
@@ -1845,9 +1976,14 @@ def recompute_union_sigma(
     json_dir: str = JSON_DIR,
     calib_seed: int = CALIB_SEED,
     calib_indices_dir: str = CALIB_INDICES_DIR,
+    sigma_level: str = SIGMA_LEVEL,
 ) -> dict[str, Any]:
-    """分别统计 calib / validation，并集写入 {task}_sigma.json。"""
-    print(f"\n=== {task_name}: 重算 σ（calib ∪ validation）===")
+    """分别统计 calib / validation，并集写入 {task}_sigma_{level}.json。"""
+    level_key = _normalize_sigma_level(sigma_level)
+    print(
+        f"\n=== {task_name}: 重算 σ（calib ∪ validation）→ "
+        f"_sigma_{level_key}.json ==="
+    )
     layer_shifts = layer_exp_shift_for_task(task_name)
     layer_divs = layer_exp_div_for_task(task_name)
 
@@ -1921,12 +2057,14 @@ def recompute_union_sigma(
         json_dir,
         max_sigma=union_maxs,
         sources=["validation", "calib"],
+        level=level_key,
     )
     print(f"  已写入并集 σ {path}")
     return {
         "min_sigma": union_mins,
         "max_sigma": union_maxs,
         "sigma_path": path,
+        "sigma_level": level_key,
         "calib_min_sigma": calib_mins,
         "validation_min_sigma": val_mins,
     }
@@ -1945,14 +2083,18 @@ def run_task(
     print_errors: bool = True,
     min_sigmas: list[float] | None = None,
     sigma_source: str | None = None,
+    sigma_level: str = SIGMA_LEVEL,
 ) -> dict:
     if eval_split not in ("validation", "calib"):
         raise ValueError(
             f"run_task 的 eval_split 须为 validation/calib，得到 {eval_split!r}"
         )
 
+    level_key = _normalize_sigma_level(sigma_level)
     if min_sigmas is None:
-        min_sigmas, sigma_source = load_min_sigma_from_json(task_name, json_dir)
+        min_sigmas, sigma_source = load_min_sigma_from_json(
+            task_name, json_dir, level=level_key
+        )
     assert sigma_source is not None
     print(f"  {task_name}: aSOR 用并集 min(σ) ← {sigma_source}")
 
@@ -2025,10 +2167,14 @@ def run_task_all(
     calib_indices_dir: str = CALIB_INDICES_DIR,
     min_sigmas: list[float] | None = None,
     sigma_source: str | None = None,
+    sigma_level: str = SIGMA_LEVEL,
 ) -> dict[str, Any]:
     """先独立跑 calib，再独立跑 validation；仅打印时并排。aSOR 用并集 σ。"""
+    level_key = _normalize_sigma_level(sigma_level)
     if min_sigmas is None:
-        min_sigmas, sigma_source = load_min_sigma_from_json(task_name, json_dir)
+        min_sigmas, sigma_source = load_min_sigma_from_json(
+            task_name, json_dir, level=level_key
+        )
     common = dict(
         sigma_only=False,
         json_dir=json_dir,
@@ -2038,6 +2184,7 @@ def run_task_all(
         print_errors=False,
         min_sigmas=min_sigmas,
         sigma_source=sigma_source,
+        sigma_level=level_key,
     )
     # 两次各 load 模型 + 各收集分数；collector 不跨 split 复用
     r_calib = run_task(task_name, device, eval_split="calib", **common)
@@ -2058,6 +2205,7 @@ def run_task_all(
 
 
 def main(argv: list[str] | None = None) -> None:
+    global SIGMA_LEVEL
     parser = argparse.ArgumentParser(
         description="thor Softmax aSOR 误差评估；σ 并集读写 sigma_out/"
     )
@@ -2097,9 +2245,18 @@ def main(argv: list[str] | None = None) -> None:
         help=f"σ JSON 目录（默认 {JSON_DIR}）",
     )
     parser.add_argument(
+        "--sigma-level",
+        choices=("low", "high"),
+        default=SIGMA_LEVEL,
+        help=(
+            "一键切换 low/high：shift、δ2、aSOR max_iters，以及 "
+            "{task}_sigma_{level}.json（默认 SIGMA_LEVEL）"
+        ),
+    )
+    parser.add_argument(
         "--recompute-sigma",
         action="store_true",
-        help="重算 calib+validation σ 并集，写入 {task}_sigma.json",
+        help="重算 calib+validation σ 并集，写入 {task}_sigma_{level}.json",
     )
     parser.add_argument(
         "--sigma-only",
@@ -2107,6 +2264,8 @@ def main(argv: list[str] | None = None) -> None:
         help="仅统计/打印 σ（配合 --recompute-sigma 可只写 JSON）",
     )
     args = parser.parse_args(argv)
+    SIGMA_LEVEL = _normalize_sigma_level(args.sigma_level)
+    sigma_level = SIGMA_LEVEL
 
     if not torch.cuda.is_available():
         print("警告：未检测到 CUDA，将使用 CPU（仍走批量 torch，但无 GPU 加速）")
@@ -2116,18 +2275,27 @@ def main(argv: list[str] | None = None) -> None:
     print("eval_softmax_cuda.py — GPU 批量 thor_softmax (aSOR)")
     print(f"设备：{device}")
     print(f"时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(
+        f"档位 SIGMA_LEVEL={sigma_level}  "
+        f"（shift/δ2/aSOR iters + σ JSON）"
+    )
     print(f"σ JSON 目录：{args.json_dir}")
     print(f"eval-split：{args.eval_split}")
     if args.eval_split == "all":
         print("  all：先评估校验集，再评估验证集；误差表每组两行（上 calib / 下 val）")
-    print("aSOR σ：始终读 {task}_sigma.json（calib∪validation 并集）")
+    print(
+        f"aSOR σ：读 {{task}}_sigma_{sigma_level}.json"
+        "（calib∪validation 并集）"
+    )
     if args.eval_split in ("calib", "all") or args.recompute_sigma:
         print(
             f"  calib indices: seed={args.calib_seed} "
             f"dir={args.calib_indices_dir}（只读文件，不重建）"
         )
     if args.recompute_sigma:
-        print("  --recompute-sigma：写并集 {task}_sigma.json")
+        print(
+            f"  --recompute-sigma：写并集 {{task}}_sigma_{sigma_level}.json"
+        )
     print(
         f"min(σ)：{'重新统计并写入' if args.recompute_sigma else '从 JSON/缓存加载'}  "
         f"e0_σ=minσ/{SIGMA_E0_DIVISOR:g}  e0_Σy²=en/{MAX_SEQ_LENGTH}/2"
@@ -2156,13 +2324,19 @@ def main(argv: list[str] | None = None) -> None:
                     json_dir=args.json_dir,
                     calib_seed=args.calib_seed,
                     calib_indices_dir=args.calib_indices_dir,
+                    sigma_level=sigma_level,
                 )
                 min_sigmas = out["min_sigma"]
                 sigma_source = out["sigma_path"]
             if args.sigma_only:
                 if not args.recompute_sigma:
-                    mins, src = load_min_sigma_from_json(task_name, args.json_dir)
-                    print(f"\n--- {task_name}  已加载并集 min(σ) ← {src} ---")
+                    mins, src = load_min_sigma_from_json(
+                        task_name, args.json_dir, level=sigma_level
+                    )
+                    print(
+                        f"\n--- {task_name}/{sigma_level}  "
+                        f"已加载并集 min(σ) ← {src} ---"
+                    )
                     for i, v in enumerate(mins):
                         print(f"  L{i}: minσ={v:.6g}  e0={e0_sigma_from_min(v):.6g}")
                 continue
@@ -2177,6 +2351,7 @@ def main(argv: list[str] | None = None) -> None:
                     calib_indices_dir=args.calib_indices_dir,
                     min_sigmas=min_sigmas,
                     sigma_source=sigma_source,
+                    sigma_level=sigma_level,
                 )
             else:
                 run_task(
@@ -2189,6 +2364,7 @@ def main(argv: list[str] | None = None) -> None:
                     calib_indices_dir=args.calib_indices_dir,
                     min_sigmas=min_sigmas,
                     sigma_source=sigma_source,
+                    sigma_level=sigma_level,
                 )
         except (FileNotFoundError, ValueError, IndexError, KeyError) as e:
             print(f"跳过 {task_name}：{e}")

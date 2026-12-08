@@ -5,10 +5,10 @@ LayerNorm HE 近似评估：方差区间统计 + 与标准 LayerNorm 的逐层�
   0. x' ← x / √((max_var·W_BUFFER+ε)·n²)
   1. numerator ← n·x' − Σx'
   2. variance ← n·Σ(x')² − (Σx')² + ε / max_for_denominator
-  3. inv_sqrt ← he_invsqrt(variance, e₀=min_var/max_var, alpha)
+  3. inv_sqrt ← he_invsqrt(variance, e₀=min_var/max_var；固定 max_iters)
   4. y ← numerator ⊗ γ ⊗ inv_sqrt ⊕ β
 
-  - α / max_iters：本文件按 task×层调参（带 α 停止）
+  - max_iters：本文件按 task×层调参（固定步数，无 α）
   - W_BUFFER / VAR_*_SCALE：统一来自 ../layernorm_poly.py（勿在此重复维护）
   - 调完 max_iters 后写回 layernorm_poly 对应任务的 high 档
   - mnli / qnli：边 hook 边统计/评估（Streaming*Tracker），不缓存全部 LN 输入
@@ -70,7 +70,7 @@ from layernorm_poly import (  # noqa: E402
 
 # ===================== 配置 =====================
 #TASK_NAMES = ["mrpc", "rte", "sst2", "cola", "qnli", "mnli"]
-TASK_NAMES = ["mrpc"]
+TASK_NAMES = ["rte"]
 LOCAL_DATA_ROOT = "../glue_datasets/"
 FINETUNED_MODEL_ROOT = "../finetuned_weight/"
 
@@ -105,27 +105,27 @@ REL_ERR_DENOM_MIN = 1e-4  # |y_ref| 低于此值的点不参与相对误差统�
 
 JSON_DIR = os.path.join(_SCRIPT_DIR, "variance_out")
 
-LAYER_INV_SQRT_ALPHA_BY_TASK: dict[str, dict[str, list[float]]] = {
-    task: {
-        "ln1": [0.00001]*12,
-        "ln2": [0.00001]*12,
-    }
-    for task in TASK_NUM_LABELS
-}
-
-# 单档 max_iters（带 α）；调完后同步到 layernorm_poly 的 high 档
+# 单档 max_iters（固定步数，无 α）；调完后同步到 layernorm_poly 的 high 档
 LAYER_INV_SQRT_MAX_ITERS_BY_TASK: dict[str, dict[str, list[int]]] = {
     "mrpc": {
         "ln1": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3],
-        "ln2": [2, 2, 4, 3, 3, 3, 3, 3, 3, 5, 5, 2],# mrpc 0.00005
+        "ln2": [2, 2, 4, 3, 3, 3, 3, 3, 3, 5, 5, 2],
     },
     "rte": {
-        "ln1": [4,4,4,4,4,4,4,4,4,4,5,6],
-        "ln2":[4,4,6,5,5,5,5,5,5,7,7,4],
+        # "ln1": [3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 5],
+        # "ln2": [3, 3, 4, 4, 4, 4, 4, 3, 4, 5, 5, 3],
+
+        "ln1": [5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 7],  
+        "ln2": [5, 5, 6, 6, 6, 6, 6, 5, 6, 7, 7, 5],
     },
     "sst2": {
-        "ln1": [4,4,4,4,4,4,4,4,4,5,5,5],
-        "ln2": [4,4,6,5,5,5,5,5,5,7,7,4],
+
+        "ln1": [2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3],
+        "ln2": [2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 2],
+
+        # "ln1": [5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6],  
+        # "ln2": [5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5],
+
     },
     # cola/qnli/mnli：初值抄 mrpc，跑通后按误差表再调
     "cola": {
@@ -290,24 +290,6 @@ def save_var_ranges_json(
     return path
 
 
-def layer_invsqrt_alpha_for_task(
-    task_name: str, kind: LayerNormKind
-) -> list[float]:
-    if task_name not in LAYER_INV_SQRT_ALPHA_BY_TASK:
-        raise KeyError(f"任务 {task_name} 未配置 LAYER_INV_SQRT_ALPHA_BY_TASK")
-    table = LAYER_INV_SQRT_ALPHA_BY_TASK[task_name]
-    if kind not in table:
-        raise KeyError(f"未知 LayerNorm 类型：{kind}")
-    alphas = table[kind]
-    if len(alphas) != NUM_LAYERS:
-        raise ValueError(f"{task_name} {kind} alpha 长度应为 {NUM_LAYERS}")
-    for i, a in enumerate(alphas):
-        a_f = float(a)
-        if not (0.0 < a_f < 1.0):
-            raise ValueError(f"{task_name} 层{i} {kind} alpha 须满足 0 < alpha < 1")
-    return [float(a) for a in alphas]
-
-
 def layer_invsqrt_max_iters_for_task(
     task_name: str, kind: LayerNormKind
 ) -> list[int]:
@@ -337,14 +319,18 @@ def _he_invsqrt_kn(en: float) -> float:
 def he_invsqrt_batched(
     variance: torch.Tensor,
     e_init: float,
-    alpha: float,
     max_iters: int,
 ) -> tuple[torch.Tensor, int]:
+    """he_invsqrt；固定跑满 max_iters 步（无 α）。"""
     an = variance.clamp(min=1e-30)
     bn = torch.ones_like(an)
     en = float(e_init)
-    iters = 0
-    while en < 1.0 - alpha and iters < max_iters:
+    if en <= 0.0:
+        raise ValueError(f"e_init 须 > 0，得到 {e_init}")
+    max_iters = int(max_iters)
+    if max_iters < 1:
+        raise ValueError(f"max_iters 须 ≥ 1，得到 {max_iters}")
+    for _ in range(max_iters):
         kn = _he_invsqrt_kn(en)
         inv_kn = 3.0 / kn
         bn = bn * (kn ** (3.0 / 2.0) / 2.0) * (inv_kn - an)
@@ -352,8 +338,7 @@ def he_invsqrt_batched(
         an = an.clamp(min=1e-30)
         bn = bn.clamp(min=1e-30, max=1e30)
         en = kn * en * (3.0 - kn * en) ** 2 / 4.0
-        iters += 1
-    return bn, iters
+    return bn, max_iters
 
 
 def he_layernorm_batched(
@@ -363,7 +348,6 @@ def he_layernorm_batched(
     var_e: float,
     min_var: float,
     max_var: float,
-    invsqrt_alpha: float,
     invsqrt_max_iters: int,
 ) -> tuple[torch.Tensor, int]:
     n = float(x.shape[-1])
@@ -382,7 +366,6 @@ def he_layernorm_batched(
     inv_sqrt, inv_iters = he_invsqrt_batched(
         variance,
         e_init=min_var / max_var,
-        alpha=invsqrt_alpha,
         max_iters=invsqrt_max_iters,
     )
 
@@ -533,8 +516,6 @@ class StreamingErrorTracker:
         self,
         layer_enable: list[bool],
         he_var_ranges: dict[str, list[list[float]]],
-        ln1_alphas: list[float],
-        ln2_alphas: list[float],
         ln1_max_iters: list[int],
         ln2_max_iters: list[int],
         ln_params: dict[tuple[int, LayerNormKind], tuple[float, torch.Tensor, torch.Tensor]],
@@ -545,7 +526,6 @@ class StreamingErrorTracker:
             raise ValueError(f"LAYER_ENABLE 长度应为 {NUM_LAYERS}")
         self.layer_enable = layer_enable
         self.he_var_ranges = he_var_ranges
-        self.alphas = {"ln1": ln1_alphas, "ln2": ln2_alphas}
         self.max_iters = {"ln1": ln1_max_iters, "ln2": ln2_max_iters}
         self.ln_params = ln_params
         self.chunk_size = int(chunk_size)
@@ -596,7 +576,6 @@ class StreamingErrorTracker:
         raw_he = self.he_var_ranges[kind][layer_idx]
         var_range = scaled_var_range(float(raw_he[0]), float(raw_he[1]))
         min_var, max_var = float(var_range[0]), float(var_range[1])
-        invsqrt_alpha = float(self.alphas[kind][layer_idx])
         invsqrt_max_iters = int(self.max_iters[kind][layer_idx])
 
         for start in range(0, n, self.chunk_size):
@@ -610,7 +589,6 @@ class StreamingErrorTracker:
                 eps,
                 min_var,
                 max_var,
-                invsqrt_alpha,
                 invsqrt_max_iters,
             )
             self._invsqrt_iters[key] = inv_iters
@@ -644,7 +622,6 @@ class StreamingErrorTracker:
                 raw_he = self.he_var_ranges[kind][layer_idx]
                 var_range = scaled_var_range(float(raw_he[0]), float(raw_he[1]))
                 min_var, max_var = float(var_range[0]), float(var_range[1])
-                invsqrt_alpha = float(self.alphas[kind][layer_idx])
                 invsqrt_max_iters = int(self.max_iters[kind][layer_idx])
                 count = self._err_count[key]
                 rel_count = self._rel_count[key]
@@ -655,7 +632,6 @@ class StreamingErrorTracker:
                     "hidden_dim": self._hidden_dim.get(key, 0),
                     "min_var": min_var,
                     "max_var": max_var,
-                    "invsqrt_alpha": invsqrt_alpha,
                     "invsqrt_max_iters": invsqrt_max_iters,
                 }
                 if count == 0:
@@ -1074,8 +1050,6 @@ def stream_error_eval_for_split(
     tracker = StreamingErrorTracker(
         LAYER_ENABLE,
         he_var_ranges,
-        layer_invsqrt_alpha_for_task(task_name, "ln1"),
-        layer_invsqrt_alpha_for_task(task_name, "ln2"),
         layer_invsqrt_max_iters_for_task(task_name, "ln1"),
         layer_invsqrt_max_iters_for_task(task_name, "ln2"),
         _extract_ln_params(model),
@@ -1107,7 +1081,6 @@ def evaluate_he_vs_reference_layernorm_gpu(
     eps: float,
     min_var: float,
     max_var: float,
-    invsqrt_alpha: float,
     invsqrt_max_iters: int,
     chunk_size: int,
     max_rows: int | None,
@@ -1148,7 +1121,6 @@ def evaluate_he_vs_reference_layernorm_gpu(
             eps,
             min_var,
             max_var,
-            invsqrt_alpha,
             invsqrt_max_iters,
         )
         last_invsqrt_iters = inv_iters
@@ -1229,8 +1201,8 @@ def _print_error_table(
         f"{'max_abs_err':>14} {'mean_abs_err':>14} "
         f"{'max_rel%':>10} {'mean_rel%':>10}"
     )
-    meta_hdr = f"{'层':>3} {'LN':>4} {'max_i':>5} {'isqrt':>5} "
-    # "  0  ln1     4     4 " → 与数字列左对齐的空白前缀
+    meta_hdr = f"{'层':>3} {'LN':>4} {'iters':>5} "
+    # "  0  ln1     4 " → 与数字列左对齐的空白前缀
     val_indent = " " * len(meta_hdr)
     if dual:
         print("    每组两行：上行=校验集(calib)，下行=验证集(validation)")
@@ -1247,7 +1219,6 @@ def _print_error_table(
             print(
                 f"{layer_idx:3d} {kind:>4} "
                 f"{st_meta['invsqrt_max_iters']:5d} "
-                f"{st_meta['invsqrt_iters']:5d} "
                 f"{_fmt_err_block(st_c)}"
             )
             print(f"{val_indent}{_fmt_err_block(st_v)}")
@@ -1258,7 +1229,7 @@ def _print_error_table(
         st = error_results[(layer_idx, kind)]
         print(
             f"{layer_idx:3d} {kind:>4} "
-            f"{st['invsqrt_max_iters']:5d} {st['invsqrt_iters']:5d} "
+            f"{st['invsqrt_max_iters']:5d} "
             f"{_fmt_err_block(st)}"
         )
 
@@ -1428,8 +1399,6 @@ def run_task(
         )
         print(f"  评估数据：{split_desc}")
 
-        ln1_alphas = layer_invsqrt_alpha_for_task(task_name, "ln1")
-        ln2_alphas = layer_invsqrt_alpha_for_task(task_name, "ln2")
         ln1_max_iters = layer_invsqrt_max_iters_for_task(task_name, "ln1")
         ln2_max_iters = layer_invsqrt_max_iters_for_task(task_name, "ln2")
 
@@ -1439,9 +1408,9 @@ def run_task(
             if not collector.layer_enable[layer_idx]:
                 continue
             layer = model.bert.encoder.layer[layer_idx]
-            for kind, ln_module, alphas, max_iters_list in (
-                ("ln1", layer.attention.output.LayerNorm, ln1_alphas, ln1_max_iters),
-                ("ln2", layer.output.LayerNorm, ln2_alphas, ln2_max_iters),
+            for kind, ln_module, max_iters_list in (
+                ("ln1", layer.attention.output.LayerNorm, ln1_max_iters),
+                ("ln2", layer.output.LayerNorm, ln2_max_iters),
             ):
                 inputs = collector.stacked(layer_idx, kind)
                 if inputs.shape[0] == 0:
@@ -1454,7 +1423,6 @@ def run_task(
                 gamma = ln_module.weight.detach()
                 beta = ln_module.bias.detach()
                 min_var, max_var = float(var_range[0]), float(var_range[1])
-                invsqrt_alpha = alphas[layer_idx]
                 invsqrt_max_iters = max_iters_list[layer_idx]
 
                 err = evaluate_he_vs_reference_layernorm_gpu(
@@ -1464,7 +1432,6 @@ def run_task(
                     eps,
                     min_var,
                     max_var,
-                    invsqrt_alpha,
                     invsqrt_max_iters,
                     ERROR_EVAL_CHUNK_SIZE,
                     MAX_VECTORS_FOR_ERROR_EVAL,
@@ -1476,7 +1443,6 @@ def run_task(
                     "hidden_dim": int(inputs.shape[-1]),
                     "min_var": min_var,
                     "max_var": max_var,
-                    "invsqrt_alpha": invsqrt_alpha,
                     "invsqrt_max_iters": invsqrt_max_iters,
                 }
 

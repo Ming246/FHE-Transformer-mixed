@@ -822,6 +822,17 @@ def main() -> None:
         help="横轴列：f_cost=bts（默认）；total_depth=乘法深度和",
     )
     parser.add_argument(
+        "--x-shift",
+        type=float,
+        default=0.0,
+        help="横轴临时平移（如 -68：现有 f_cost 统一减 68 再画，不改 CSV）",
+    )
+    parser.add_argument(
+        "--name-suffix",
+        default="",
+        help="输出文件名后缀；未指定且 --x-shift≠0 时自动加 _xshift{值}",
+    )
+    parser.add_argument(
         "--baseline-cache",
         default=BASELINE_CACHE_PATH,
         help="baseline 准确率缓存 JSON",
@@ -856,10 +867,21 @@ def main() -> None:
     if not methods:
         raise SystemExit("未选择任何 --methods")
     xlabel = X_LABELS[args.x_col]
+    x_shift = float(args.x_shift)
+    name_suffix = str(args.name_suffix or "")
+    if not name_suffix and x_shift != 0.0:
+        # e.g. -68.0 → _xshift-68
+        shift_tag = (
+            str(int(x_shift))
+            if float(x_shift).is_integer()
+            else str(x_shift)
+        )
+        name_suffix = f"_xshift{shift_tag}"
     os.makedirs(args.output_dir, exist_ok=True)
 
     for split in args.splits:
-        print(f"\n=== split={split}  x={args.x_col} ({xlabel}) ===")
+        shift_note = f"  x_shift={x_shift:+g}" if x_shift != 0.0 else ""
+        print(f"\n=== split={split}  x={args.x_col} ({xlabel}){shift_note} ===")
         refs_by_task: dict[str, dict[str, ParetoPoint]] = {}
         if not args.no_low_high:
             refs_by_task = load_low_high_json(
@@ -891,6 +913,15 @@ def main() -> None:
             ref_n = len(refs_by_task.get(task, {}))
             print(f"{task.upper()}: {counts}  refs={ref_n}")
 
+        if x_shift != 0.0:
+            for method_pts in task_data.values():
+                for pts in method_pts.values():
+                    for p in pts:
+                        p.cost = float(p.cost) + x_shift
+            for refs in refs_by_task.values():
+                for p in refs.values():
+                    p.cost = float(p.cost) + x_shift
+
         fig_p = build_pareto_figure(
             task_data,
             args.tasks,
@@ -900,7 +931,8 @@ def main() -> None:
             refs_by_task=refs_by_task,
         )
         out_p = os.path.join(
-            args.output_dir, f"evolution_compare_pareto_{split}.pdf"
+            args.output_dir,
+            f"evolution_compare_pareto_{split}{name_suffix}.pdf",
         )
         fig_p.savefig(out_p, format="pdf", bbox_inches="tight")
         plt.close(fig_p)
@@ -915,7 +947,8 @@ def main() -> None:
             refs_by_task=refs_by_task,
         )
         out_a = os.path.join(
-            args.output_dir, f"evolution_compare_acc_{split}.pdf"
+            args.output_dir,
+            f"evolution_compare_acc_{split}{name_suffix}.pdf",
         )
         fig_a.savefig(out_a, format="pdf", bbox_inches="tight")
         plt.close(fig_a)

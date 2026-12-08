@@ -1,20 +1,17 @@
 """
 thor_softmax 近似：参数 + 实现（生产路径）。
 
-参数权威来源（本文件维护，eval_softmax_cuda 只读）：
+参数权威来源（本文件维护；eval_softmax_cuda 可独立调参后回写）：
   - THOR_DELTA1 / THOR_INPUT_SCALE / SIGMA_E0_DIVISOR / 多项式系数
-  - LAYER_EXP_SHIFT_BY_TASK / LAYER_EXP_DIV_BY_TASK
-  - 两档 aSOR max_iters（0=low / 1=high；high 应对齐 eval 调好的次数）
-
-eval_softmax_cuda.py 仅保留 α 与单档 max_iters 用于带 α 的误差调参；
-调完后请把 max_iters 写回本文件对应任务的 high 档。
+  - LAYER_EXP_SHIFT_BY_TASK / LAYER_EXP_DIV_BY_TASK（task → low/high → 12 层）
+  - 两档 aSOR max_iters（0=low / 1=high）
+  - min(σ)：nolinear/sigma_out/{task}_sigma_{low|high}.json
 
   - exp：THOR Horner 多项式 + δ1/δ2 平方还原
   - 倒数：aSOR（固定迭代次数，无 α；α 仅留在 eval_softmax_cuda）
-  - 第一次 e0 = min(σ)/SIGMA_E0_DIVISOR；min(σ) 来自 nolinear/sigma_out/
-    （calib∪validation 并集：min 取更小）
+  - 第一次 e0 = min(σ)/SIGMA_E0_DIVISOR（按 Softmax 档位读对应 σ JSON）
   - δ2 轮 e0 = 上一轮结束 en / MAX_SEQ_LENGTH（与 eval 一致）
-  - 高/低档由 max_iters 区分；Σy² 最多两轮各有独立上限
+  - Σy² 最多两轮；SUM_SQ2 仅 δ2=4 的层非零
 
 用法：
     from softmax_poly import ThorSoftmaxEvaluator, additive_attention_mask_to_key_valid
@@ -70,70 +67,143 @@ THOR_EXP_POLY_COEFFS: list[float] = [
 ]
 THOR_EXP_POLY_COEFFS = [c * 1533.0 for c in THOR_EXP_POLY_COEFFS]
 
-# per-task × 12 层：exp shift / delta2（各精度档位共用）
-LAYER_EXP_SHIFT_BY_TASK: dict[str, list[float]] = {
-    "mrpc": [
-        14, 18, 38.5, 19.5, 18.5, 18,
-        18, 19, 31, 30, 28, 27,
-    ],
-    "rte": [
-        16, 26, 38, 26.5, 18.5, 18,
-        17, 25, 26, 26, 17.5, 16.5,
-    ],
-    "sst2": [
-        13.5, 15.5, 33.5, 22.5, 20, 19.5,
-        20.5, 20.5, 22, 22, 30, 23,
-    ],
-    "cola": [
-        12.5, 16, 31, 21, 15.5, 18,
-        16, 16, 20.5, 20.5, 23.5, 20,
-    ],
-    "qnli": [
-        16, 25, 44, 26, 25.5, 23.5,
-        17.5, 18, 27, 26.5, 25.5, 24,
-    ],
-    "mnli": [
-        16, 26.5, 44, 26.5, 24.5, 24,
-        24.5, 24, 27, 28, 28.5, 26,
-    ],
+# per-task × low/high × 12 层：exp shift / delta2
+# low ← nolinear/eval_softmax_cuda.py 当前表；high ← 原生产共用表
+LAYER_EXP_SHIFT_BY_TASK: dict[str, dict[str, list[float]]] = {
+    "mrpc": {
+        "low": [
+            14, 18, 38.5, 19.5, 18.5, 18,
+            18, 19, 24.5, 22.5, 19.5, 20.0,
+        ],
+        "high": [
+            14, 18, 38.5, 19.5, 18.5, 18,
+            18, 19, 31, 30, 28, 27,
+        ],
+    },
+    "rte": {
+        "low": [
+            16, 20, 38, 20, 18, 19,
+            19, 20, 19, 20, 18.5, 16.5,
+        ],
+        "high": [
+            16, 26, 38, 27, 25, 24,
+            25, 25, 26, 27, 25, 16.5,
+        ],
+    },
+    "sst2": {
+        "low": [
+            13.5, 15.5, 33.5, 18, 15.5, 16.5,
+            16.5, 16.5, 18.5, 16.5, 30, 15.5,
+        ],
+        "high": [
+            13.5, 15.5, 33.5, 22.5, 20, 19.5,
+            20.5, 20.5, 22, 22, 30, 23,
+        ],
+    },
+    "cola": {
+        "low": [
+            12.5, 16, 31, 17, 15.5, 16.5,
+            16, 16, 16.5, 15, 23.5, 14.5,
+        ],
+        "high": [
+            12.5, 16, 31, 21, 15.5, 18,
+            16, 16, 20.5, 20.5, 23.5, 20,
+        ],
+    },
+    "qnli": {
+        "low": [
+            16, 20.5, 44, 22, 20.5, 20.5,
+            17.5, 18, 23, 21, 22, 20,
+        ],
+        "high": [
+            16, 25, 44, 26, 25.5, 23.5,
+            17.5, 18, 27, 26.5, 25.5, 24,
+        ],
+    },
+    "mnli": {
+        "low": [
+            16, 21.5, 44, 22.5, 19.5, 19.5,
+            19, 19.5, 21, 21.5, 23.5, 17.5,
+        ],
+        "high": [
+            16, 26.5, 44, 26.5, 24.5, 24,
+            24.5, 24, 27, 28, 28.5, 26,
+        ],
+    },
 }
 
-LAYER_EXP_DIV_BY_TASK: dict[str, list[float]] = {
-    "mrpc": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
-    "rte": [2.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 2.0, 2.0],
-    "sst2": [2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
-    "cola": [2.0, 2.0, 4.0, 4.0, 2.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
-    "qnli": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
-    "mnli": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+LAYER_EXP_DIV_BY_TASK: dict[str, dict[str, list[float]]] = {
+    "mrpc": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "rte": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0],
+    },
+    "sst2": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 2.0],
+        "high": [2.0, 2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "cola": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 2.0],
+        "high": [2.0, 2.0, 4.0, 4.0, 2.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "qnli": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 4.0, 4.0, 4.0, 4.0],
+    },
+    "mnli": {
+        "low": [2.0, 2.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+        "high": [2.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0],
+    },
 }
 
 
-def k_key_encode_scale(task: str, layer_idx: int) -> float:
+def softmax_level_key(level: int | str) -> str:
+    if isinstance(level, str):
+        if level not in SOFTMAX_LEVEL_KEYS:
+            raise ValueError(f"softmax level 非法：{level!r}")
+        return level
+    if level < 0 or level >= len(SOFTMAX_LEVEL_KEYS):
+        raise ValueError(f"softmax level 非法：{level}")
+    return SOFTMAX_LEVEL_KEYS[level]
+
+
+def layer_exp_div(task: str, layer_idx: int, level: int | str) -> float:
+    key = softmax_level_key(level)
+    return float(LAYER_EXP_DIV_BY_TASK[task][key][layer_idx])
+
+
+def layer_exp_shift(task: str, layer_idx: int, level: int | str) -> float:
+    key = softmax_level_key(level)
+    return float(LAYER_EXP_SHIFT_BY_TASK[task][key][layer_idx])
+
+
+def k_key_encode_scale(
+    task: str, layer_idx: int, level: int | str = 1
+) -> float:
     """
     DualRail KEY W+bias encode scale ``1/(√d · THOR_INPUT_SCALE · δ1 · δ2)``.
 
-    BERT-base ``√d = √64 = 8`` (attention temperature, normally ``QKᵀ/√d``);
-    ``THOR_INPUT_SCALE = 8`` (exp poly domain); ``δ1·δ2`` per-layer so Softmax
-    entry skips ``mult_scalar``.  Numerically ``1/(64·δ1·δ2)``.
+    BERT-base ``√d = √64 = 8``；``THOR_INPUT_SCALE = 8``；``δ2`` 取该 Softmax 档。
+    密文编码写入 ``att_L{n}_{low|high}.pkl``，推理按方案 Softmax 档加载；
+    明文 Softmax 自带 ``/δ2``，不依赖 KEY bake。
     """
-    d2 = float(LAYER_EXP_DIV_BY_TASK[task][layer_idx])
+    d2 = layer_exp_div(task, layer_idx, level)
     return 1.0 / (64.0 * float(THOR_DELTA1) * d2)
 
 
-def score_hf_decode_bake(task: str, layer_idx: int) -> float:
+def score_hf_decode_bake(
+    task: str, layer_idx: int, level: int | str = 1
+) -> float:
     """
-    DualRail score packs → HF ``att_score`` (pre-exp logits).
+    DualRail score packs → HF ``att_score``（pre-exp logits）。
 
-    KEY bake already includes ``/√d`` and ``/THOR_INPUT_SCALE·δ1·δ2``.  DualRail
-    island amplitude vs HF needs decode ``×(THOR_INPUT_SCALE·δ1·δ2)`` (= ``8·δ1·δ2``
-    for base); the ``√d`` factor is accounted for in the island geometry /
-    KEY bake pairing (not a second ``×√d`` here).
-
-    Softmax/exp (``exp_input_prescaled=True``) consumes island packs as-is:
-    that amplitude already equals the poly domain ``x/(δ1·δ2·THOR_INPUT_SCALE)``
-    with ``x`` at HF (post-``/√d``) scale.
+    KEY bake 已含 ``/√d`` 与 ``/THOR_INPUT_SCALE·δ1·δ2``；解码乘回
+    ``THOR_INPUT_SCALE·δ1·δ2``（须与该层 ATT pickle 的 Softmax 档一致）。
     """
-    d2 = float(LAYER_EXP_DIV_BY_TASK[task][layer_idx])
+    d2 = layer_exp_div(task, layer_idx, level)
     return float(THOR_INPUT_SCALE) * float(THOR_DELTA1) * d2
 
 
@@ -150,82 +220,83 @@ def _clamp_iters(vals: list[int], delta: int) -> list[int]:
 
 LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK: dict[str, dict[str, list[int]]] = {
     "mrpc": {
-        "low": [4, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4],
+        "low": [4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6],
         "high": [5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],  
     },
     "rte": {
-        "low": [5, 4, 4, 4, 5, 5, 5, 4, 4, 4, 5, 5],
-        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],  
+        "low": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
     },
     "sst2": {
-        "low": [5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 5, 4],
+        "low": [4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 5, 5],
         "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],  
     },
 
     "cola": {
-        "low": [4, 5, 4, 4, 5, 4, 5, 5, 4, 4, 4, 4],
+        "low": [4, 5, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6],
         "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6], 
     },
     "qnli": {
-        "low": [5, 4, 6, 4, 4, 4, 5, 5, 4, 4, 4, 4],
+        "low": [5, 6, 5, 6, 6, 6, 5, 5, 6, 6, 6, 6],
         "high": [6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6],
     },
     "mnli": {
-        "low": [5, 4, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+        "low": [5, 6, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6],
         "high": [7, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6], 
     },
 }
 
 LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK: dict[str, dict[str, list[int]]] = {
     "mrpc": {
-        "low": [5, 5, 4, 5, 5, 5, 5, 5, 4, 4, 4, 4],
+        "low": [5, 5, 4, 5, 5, 5, 5, 5, 6, 5, 5, 5],
         "high": [7, 7, 6, 7, 7, 7, 7, 7, 6, 6, 6, 6],
     },
     "rte": {
-        "low": [5, 4, 5, 4, 5, 5, 5, 4, 4, 4, 5, 5],
-        "high": [7, 6, 7, 6, 7, 7, 7, 6, 6, 6, 7, 7],
+        "low": [5, 6, 5, 6, 5, 5, 6, 6, 5, 6, 6, 5],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
     },
     "sst2": {
-        "low": [5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 5, 4],
-        "high": [7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6], 
+        "low": [4, 4, 5, 6, 5, 5, 5, 5, 5, 5, 5, 5],
+        "high": [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6], 
     },
     "cola": {
         "low": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
         "high": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
     },
     "qnli": {
-        "low": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "low": [5, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5, 5],
         "high": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
     },
     "mnli": {
-        "low": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "low": [5, 6, 5, 6, 5, 5, 5, 5, 5, 6, 6, 5],
         "high": [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
     },
 }
 
+# Σy² 第 2 轮：仅 δ2=4 的层非零（与同档 LAYER_EXP_DIV 对齐）
 LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK: dict[str, dict[str, list[int]]] = {
     "mrpc": {
-        "low": [0, 0, 5, 0, 0, 0, 0, 0, 5, 5, 5, 5],
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "high": [0, 0, 6, 0, 0, 0, 0, 0, 6, 6, 6, 6],
     },
     "rte": {
-        "low": [0, 5, 5, 5, 0, 0, 0, 5, 5, 5, 0, 0],
-        "high": [0, 7, 7, 7, 0, 0, 0, 7, 7, 7, 0, 0],
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        "high": [0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0],
     },
     "sst2": {
-        "low": [0, 0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5, 0],
         "high": [0, 0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6],
     },
     "cola": {
-        "low": [0, 0, 5, 5, 0, 5, 0, 0, 5, 5, 5, 5],
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5, 0],
         "high": [0, 0, 7, 7, 0, 7, 0, 0, 7, 7, 7, 7],
     },
     "qnli": {
-        "low": [0, 5, 5, 5, 5, 5, 0, 0, 5, 5, 5, 5],
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "high": [0, 7, 7, 7, 7, 7, 0, 0, 7, 7, 7, 7],
     },
     "mnli": {
-        "low": [0, 5, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5],
+        "low": [0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "high": [0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
     },
 }
@@ -237,8 +308,8 @@ for _task in LAYER_EXP_SHIFT_BY_TASK:
     for _level in SOFTMAX_LEVEL_KEYS:
         SOFTMAX_CONFIG_BANK[_task][_level] = {
             "delta1": THOR_DELTA1,
-            "layer_exp_shift": LAYER_EXP_SHIFT_BY_TASK[_task],
-            "layer_exp_div": LAYER_EXP_DIV_BY_TASK[_task],
+            "layer_exp_shift": LAYER_EXP_SHIFT_BY_TASK[_task][_level],
+            "layer_exp_div": LAYER_EXP_DIV_BY_TASK[_task][_level],
             "asor_max_iters_sigma": (
                 LAYER_ASOR_MAX_ITERS_SIGMA_BY_TASK[_task][_level]
             ),
@@ -273,19 +344,28 @@ def _check_power_of_two(name: str, val: float) -> int:
     return n
 
 
-def sigma_json_path(task_name: str, json_dir: str = _SIGMA_JSON_DIR) -> str:
-    return os.path.join(json_dir, f"{task_name}_sigma.json")
+def sigma_json_path(
+    task_name: str,
+    level: int | str = 0,
+    json_dir: str = _SIGMA_JSON_DIR,
+) -> str:
+    """``nolinear/sigma_out/{task}_sigma_{low|high}.json``。"""
+    key = softmax_level_key(level)
+    return os.path.join(json_dir, f"{task_name}_sigma_{key}.json")
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def load_min_sigma_for_task(
-    task_name: str, json_dir: str = _SIGMA_JSON_DIR
+    task_name: str,
+    level: int | str = 0,
+    json_dir: str = _SIGMA_JSON_DIR,
 ) -> tuple[float, ...]:
-    """读 nolinear/sigma_out/{task}_sigma.json 的 min_sigma[12]。"""
-    path = sigma_json_path(task_name, json_dir)
+    """读 ``{task}_sigma_{low|high}.json`` 的 min_sigma[12]。"""
+    key = softmax_level_key(level)
+    path = sigma_json_path(task_name, key, json_dir)
     if not os.path.isfile(path):
         raise FileNotFoundError(
-            f"σ JSON 不存在：{path}；请先运行 "
+            f"σ JSON 不存在：{path}；请用对应档位的 shift/δ2 跑 "
             f"`python3 nolinear/eval_softmax_cuda.py --recompute-sigma`"
         )
     with open(path, encoding="utf-8") as f:
@@ -304,7 +384,9 @@ def load_min_sigma_for_task(
     for i, v in enumerate(values):
         vf = float(v)
         if not (vf > 0.0) or not math.isfinite(vf):
-            raise ValueError(f"{task_name} 层{i} min_sigma={v} 须为有限正数")
+            raise ValueError(
+                f"{task_name}/{key} 层{i} min_sigma={v} 须为有限正数"
+            )
         out.append(vf)
     return tuple(out)
 
@@ -332,10 +414,9 @@ def asor_final_en(e0: float, max_iters: int) -> float:
 def softmax_config_for_layer(task_name: str, layer_idx: int, level: int) -> dict:
     if task_name not in SOFTMAX_CONFIG_BANK:
         raise KeyError(f"任务 {task_name} 未配置 SOFTMAX_CONFIG_BANK")
-    if level < 0 or level >= len(SOFTMAX_LEVEL_KEYS):
-        raise ValueError(f"softmax level 非法：{level}")
-    cfg = SOFTMAX_CONFIG_BANK[task_name][SOFTMAX_LEVEL_KEYS[level]]
-    min_sigma = float(load_min_sigma_for_task(task_name)[layer_idx])
+    level_key = softmax_level_key(level)
+    cfg = SOFTMAX_CONFIG_BANK[task_name][level_key]
+    min_sigma = float(load_min_sigma_for_task(task_name, level_key)[layer_idx])
     return {
         "delta1": cfg["delta1"],
         "shift": cfg["layer_exp_shift"][layer_idx],

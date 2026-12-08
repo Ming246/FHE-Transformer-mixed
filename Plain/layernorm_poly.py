@@ -5,13 +5,13 @@ HE LayerNorm 近似：参数 + 实现（生产路径）。
   - W_BUFFER / VAR_MIN_SCALE / VAR_MAX_SCALE
   - 两档 he_invsqrt max_iters（0=low / 1=high；high 应对齐 eval 调好的次数）
 
-nolinear/layernorm.py 仅保留 α 与单档 max_iters 用于带 α 的误差调参；
+nolinear/layernorm.py 用单档 max_iters 做固定步数误差评估；
 调完后请把 max_iters 写回本文件对应任务的 high 档。
 
 M 缩放 + he_invsqrt；不含 CKKS 编码 bookend。
 方差区间来自 nolinear/variance_out/{task}_variance.json
 （calib∪validation 原始 [min,max]）；使用时再 × VAR_MIN_SCALE / VAR_MAX_SCALE。
-he_invsqrt 固定跑 max_iters 步（无 α；α 仅留在 nolinear/layernorm.py 调参）。
+he_invsqrt 固定跑 max_iters 步（无 α）。
 
 用法：
     from layernorm_poly import HeLayerNormPolyEvaluator, layernorm_config_for_layer
@@ -65,24 +65,24 @@ LAYER_INV_SQRT_MAX_ITERS_BY_TASK: dict[str, dict[str, dict[str, list[int]]]] = {
     },
     "rte": {
         "low": {
-            "ln1": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4],
-            "ln2": [2, 2, 4, 3, 3, 3, 3, 3, 3, 5, 5, 2],
+            "ln1": [3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 5],
+            "ln2": [3, 3, 4, 4, 4, 4, 4, 3, 4, 5, 5, 3],
         },
 
         "high": {
-            "ln1": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 7],  
-            "ln2": [5, 5, 7, 6, 6, 6, 6, 6, 6, 7, 7, 5],
+            "ln1": [5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 7],
+            "ln2": [5, 5, 6, 6, 6, 6, 6, 5, 6, 7, 7, 5],
         },
     },
     "sst2": {
         "low": {
             "ln1": [2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3],
-            "ln2": [2, 2, 4, 3, 3, 3, 3, 3, 3, 5, 5, 2],
+            "ln2": [2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2],
         },
 
         "high": {
             "ln1": [5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6],  
-            "ln2": [5, 5, 7, 6, 6, 6, 6, 6, 6, 7, 7, 5],
+            "ln2": [5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5],
         },
     },
     "cola": {

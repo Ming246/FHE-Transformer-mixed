@@ -19,22 +19,61 @@ from transformers import (
 
 # ===================== 配置区 =====================
 # 用法：python3 2.FineTuning_bert.py cola
+#       python3 2.FineTuning_bert.py rte 13   # 可选第二参数：随机种子
 SUPPORTED_TASKS = ["mrpc", "rte", "sst2", "mnli", "cola", "qnli"]
 TASK_NAME = sys.argv[1] if len(sys.argv) > 1 else "mrpc"
 assert TASK_NAME in SUPPORTED_TASKS, f"不支持的任务：{TASK_NAME}；可选 {SUPPORTED_TASKS}"
+TRAIN_SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 42
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LOCAL_MODEL_PATH = os.path.join(_REPO_ROOT, "bert_weight")
 LOCAL_DATA_ROOT = os.path.join(_REPO_ROOT, "glue_datasets")
 SAVE_FINETUNED_PATH = os.path.join(_REPO_ROOT, "finetuned_weight", TASK_NAME)
 
-TRAIN_EPOCHS = 5 if TASK_NAME == "cola" else 3
-LEARNING_RATE = 2e-5
-WEIGHT_DECAY = 0.01
-WARMUP_RATIO = 0.06
+# 各任务超参（小数据集 RTE/CoLA/MRPC 加长训练 + 更大有效 batch，按 epoch 留最优）
+_DEFAULT_HPARAMS = {
+    "epochs": 3,
+    "lr": 2e-5,
+    "weight_decay": 0.01,
+    "warmup_ratio": 0.06,
+    "batch_size": 8,
+    "grad_accum": 2,
+}
+TASK_HPARAMS: dict[str, dict] = {
+    "rte": {
+        # train 仅 ~2.5k：多 epoch + 有效 batch 32，靠 load_best_model_at_end 防过拟合
+        "epochs": 10,
+        "lr": 2e-5,
+        "weight_decay": 0.01,
+        "warmup_ratio": 0.1,
+        "batch_size": 16,
+        "grad_accum": 2,
+    },
+    "cola": {
+        "epochs": 8,
+        "lr": 2e-5,
+        "weight_decay": 0.01,
+        "warmup_ratio": 0.1,
+        "batch_size": 16,
+        "grad_accum": 2,
+    },
+    "mrpc": {
+        "epochs": 5,
+        "lr": 2e-5,
+        "weight_decay": 0.01,
+        "warmup_ratio": 0.1,
+        "batch_size": 16,
+        "grad_accum": 2,
+    },
+}
+_hp = {**_DEFAULT_HPARAMS, **TASK_HPARAMS.get(TASK_NAME, {})}
+TRAIN_EPOCHS = int(_hp["epochs"])
+LEARNING_RATE = float(_hp["lr"])
+WEIGHT_DECAY = float(_hp["weight_decay"])
+WARMUP_RATIO = float(_hp["warmup_ratio"])
 MAX_SEQ_LENGTH = 128
-BATCH_SIZE = 8
-GRADIENT_ACCUMULATION_STEPS = 2
+BATCH_SIZE = int(_hp["batch_size"])
+GRADIENT_ACCUMULATION_STEPS = int(_hp["grad_accum"])
 LOG_STEP = 10
 NUM_LABELS = 3 if TASK_NAME == "mnli" else 2
 METRIC_FOR_BEST = "matthews_correlation" if TASK_NAME == "cola" else "accuracy"
@@ -54,6 +93,11 @@ print(f"✅ 使用设备：{device}")
 print(f"✅ 当前任务：{TASK_NAME.upper()} - {TASK_DESCRIPTIONS[TASK_NAME]}")
 print(f"✅ 分类类别数：{NUM_LABELS}")
 print(f"✅ 最优模型指标：{METRIC_FOR_BEST}")
+print(
+    f"✅ 超参：epochs={TRAIN_EPOCHS} lr={LEARNING_RATE} "
+    f"batch={BATCH_SIZE}×{GRADIENT_ACCUMULATION_STEPS} "
+    f"warmup={WARMUP_RATIO} wd={WEIGHT_DECAY} seed={TRAIN_SEED}"
+)
 
 
 def compute_metrics(eval_pred):
@@ -127,13 +171,15 @@ training_args = TrainingArguments(
     logging_first_step=True,
     eval_strategy="epoch",
     save_strategy="epoch",
+    save_total_limit=3,
     load_best_model_at_end=True,
     metric_for_best_model=METRIC_FOR_BEST,
     greater_is_better=True,
     fp16=torch.cuda.is_available(),
     report_to="none",
     disable_tqdm=False,
-    seed=42,
+    seed=TRAIN_SEED,
+    data_seed=TRAIN_SEED,
 )
 
 
@@ -328,6 +374,7 @@ with open(summary_path, "w", encoding="utf-8") as f:
     f.write(f"warmup_ratio={WARMUP_RATIO}\n")
     f.write(f"batch_size={BATCH_SIZE}\n")
     f.write(f"grad_accum={GRADIENT_ACCUMULATION_STEPS}\n")
+    f.write(f"seed={TRAIN_SEED}\n")
     f.write(f"timestamp={datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
 print(f"📄 结果摘要已保存：{summary_path}")
 

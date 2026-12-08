@@ -6,7 +6,7 @@
 方案数组顺序（长度 48 = 12 层 × 4）：
   [layer0_softmax, layer0_ln1, layer0_gelu, layer0_ln2,
    layer1_softmax, layer1_ln1, layer1_gelu, layer1_ln2, ...]
-元素 0 / 1 / 2 / 3 分别表示低 / 中 / 高多项式方案 / 原始函数。
+元素取值：0=low，1=high，2=original（精确算子）。
 
 用法：
   python3 poly_model_inference.py                         # 默认 all：校验集+验证集
@@ -35,7 +35,7 @@ from transformers import (
 
 # ===================== 配置区 =====================
 #TASK_NAMES = ["mrpc", "rte", "sst2", "cola", "qnli", "mnli"]
-TASK_NAMES = ["mrpc"]
+TASK_NAMES = ["rte"]
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LOCAL_DATA_ROOT = os.path.join(_REPO_ROOT, "glue_datasets")
 FINETUNED_MODEL_ROOT = os.path.join(_REPO_ROOT, "finetuned_weight")
@@ -57,8 +57,8 @@ DEFAULT_EVAL_SPLIT = "all"  # "all" | "validation" | "calib"
 CALIB_SEED = 42
 CALIB_INDICES_DIR = os.path.join(_REPO_ROOT, "results", "coverage_metrics")
 
-# per-dataset 方案：key=数据集名，value=长度 48 的 0/1/3 数组（0=low,1=high,3=original）
-SCHEME_ORIGINAL = 3
+# per-dataset 方案：key=数据集名，value=长度 48 的 0/1/2 数组（0=low,1=high,2=original）
+SCHEME_ORIGINAL = 2
 SCHEME_LEVEL_NAMES: dict[int, str] = {
     0: "low",
     1: "high",
@@ -109,40 +109,12 @@ def normalize_scheme(
 
 def _init_poly_schemes() -> dict[str, list[int]]:
     raw: dict[str, list[int]] = {
-        "mrpc": [1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-        "rte": [
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-        ], #rte数据集第四层gelu有问题
-        "sst2": [
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-            0, 0, 0, 0,   0, 0, 0, 0,   0, 0, 0, 0,
-        ],
-        "cola": [
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-        ],
-        "qnli": [
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-        ],
-        "mnli": [
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-            1, 1, 0, 1,   1, 1, 0, 1,   1, 1, 0, 1,
-        ],
-        # "mrpc": [0]*48,
-        # "rte": [0]*48,
-        # "sst2": [0]*48,
+        "mrpc": [0]*48,
+        "rte": [1]*48,
+        "sst2": [0]*48,
+        "cola": [0]*48,
+        "qnli": [0]*48,
+        "mnli": [0]*48,
     }
     return {
         task: normalize_scheme(scheme, task_name=task, validate=True)
@@ -183,7 +155,8 @@ def validate_scheme(scheme: list[int], task_name: str = "") -> None:
     for idx, level in enumerate(scheme):
         if level not in SCHEME_LEVEL_NAMES:
             raise ValueError(
-                f"{task_name} 方案下标 {idx} 取值非法：{level}（仅允许 0/1/3）"
+                f"{task_name} 方案下标 {idx} 取值非法：{level}"
+                f"（仅允许 0=low / 1=high / 2=original）"
             )
         slot = idx % SCHEME_SLOTS_PER_LAYER
         if slot == 2 and not is_original_scheme(level):
@@ -383,7 +356,7 @@ def apply_polynomial_scheme(
 ) -> None:
     """
     按方案为 12 层注册 Softmax / GeLU / LayerNorm 替换。
-    档位 0/1 用多项式近似（low/high）；3 保留原始算子。
+    档位 0/1 用多项式近似（low/high）；2 保留精确算子。
     需已设置 attn_implementation='eager' 且已调用 install_eager_attention_poly_patch()。
     """
     validate_scheme(scheme)

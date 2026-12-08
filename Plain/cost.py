@@ -1,16 +1,16 @@
 """
 POLY_SCHEMES 方案 cost。
 
-方案数组：长度 48 = 12 层 × (softmax, ln1, gelu, ln2)，元素 0/1=多项式档位（low/high），3=原始函数（深度=0）。
+方案数组：长度 48 = 12 层 × (softmax, ln1, gelu, ln2)，元素 0/1=多项式档位（low/high），2=精确算子（深度=0）。
 
 - ``compute_scheme_cost`` / ``total_depth``：微事件图上 **真实消耗的乘法深度和**
   \(\sum_e e.\mathrm{depth}\)（``build_bootstrap_events``，默认 phase C）。
   不含 bootstrap 后 level-up 扔掉的剩余深度。
 - ``compute_scheme_bts`` / ``compute_f_cost(..., cost_mode='bts')``：
-  DualRail DP 主路 placements **加上** HE 旁路 ``align_bypass`` / exp AUX
-  的实际 bootstrap 次数（``HE/bts_ops.optimize_bootstrap`` 的
-  ``bts_count``；``spine_bts_count`` / ``bypass_bts_count`` 分项）。
-  放置点仍只由主路 DP 决定；budget 默认 14。
+  DualRail DP 总 bts（``HE/bts_ops``；budget 默认 14）。
+  ``join_mode``：``legacy``（默认，会合不刷）| ``joint``（会合可选主/旁/双刷）。
+  仅代码控制：改 ``HE/bts_ops.DEFAULT_JOIN_MODE`` 或传 ``join_mode=``。
+  旧策略入口：``dp_bts_count_legacy`` / ``optimize_bootstrap_events_legacy``。
 
 深度公式（与 phase C 微事件 ``kind`` 和一致）：
   Softmax core:   ``softmax_he_depth`` = BASE + asor_σ×1 + Σy² asor×1
@@ -37,10 +37,11 @@ from softmax_poly import (
     LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK,
     LAYER_EXP_DIV_BY_TASK,
     SOFTMAX_LEVEL_KEYS,
+    layer_exp_div,
 )
 
 NUM_LAYERS = 12
-SCHEME_ORIGINAL = 3
+SCHEME_ORIGINAL = 2
 SCHEME_SLOTS_PER_LAYER = 4
 SCHEME_LEN = NUM_LAYERS * SCHEME_SLOTS_PER_LAYER
 
@@ -105,7 +106,7 @@ def _thor_bts_ops():
     return mod
 
 
-_BTS_MEMO: dict[tuple[str, tuple[int, ...], int, str], int] = {}
+_BTS_MEMO: dict[tuple[str, tuple[int, ...], int, str, str], int] = {}
 
 
 def _scheme_bts_cached(
@@ -113,18 +114,21 @@ def _scheme_bts_cached(
     scheme: tuple[int, ...],
     budget: int,
     phase: str,
+    join_mode: str | None = None,
 ) -> int:
-    key = (task_name, scheme, int(budget), phase)
+    bts_ops = _thor_bts_ops()
+    mode = bts_ops.resolve_join_mode(join_mode)
+    key = (task_name, scheme, int(budget), phase, mode)
     hit = _BTS_MEMO.get(key)
     if hit is not None:
         return hit
-    bts_ops = _thor_bts_ops()
     val = int(
         bts_ops.compute_scheme_bts(
             task_name,
             list(scheme),
             budget=int(budget),
             phase=phase,
+            join_mode=mode,
         )
     )
     _BTS_MEMO[key] = val
@@ -132,16 +136,17 @@ def _scheme_bts_cached(
 
 
 def _f_cost_worker(
-    item: tuple[str, tuple[int, ...], str, int | None, str],
+    item: tuple[str, tuple[int, ...], str, int | None, str, str | None],
 ) -> tuple[tuple[int, ...], int]:
     """进程池 worker：返回 (scheme, f_cost)。"""
-    task_name, scheme, cost_mode, budget, phase = item
+    task_name, scheme, cost_mode, budget, phase, join_mode = item
     val = compute_f_cost(
         task_name,
         list(scheme),
         cost_mode=cost_mode,
         budget=budget,
         phase=phase,
+        join_mode=join_mode,
     )
     return scheme, int(val)
 
@@ -163,6 +168,7 @@ def compute_f_cost_many(
     budget: int | None = None,
     phase: str = "C",
     workers: int | None = None,
+    join_mode: str | None = None,
 ) -> list[int]:
     """
     批量 ``f_cost``。相同 scheme 只算一次；``workers>1`` 时进程池并行 DP。
@@ -174,12 +180,14 @@ def compute_f_cost_many(
     unique: list[tuple[int, ...]] = list(dict.fromkeys(keys))
     n_workers = default_bts_workers() if workers is None else max(1, int(workers))
     bgt = BTS_DEPTH_BUDGET if budget is None else int(budget)
+    bts_ops = _thor_bts_ops()
+    mode = bts_ops.resolve_join_mode(join_mode)
 
     memo: dict[tuple[int, ...], int] = {}
     missing: list[tuple[int, ...]] = []
     if cost_mode == "bts":
         for sch in unique:
-            hit = _BTS_MEMO.get((task_name, sch, bgt, phase))
+            hit = _BTS_MEMO.get((task_name, sch, bgt, phase, mode))
             if hit is None:
                 missing.append(sch)
             else:
@@ -193,7 +201,12 @@ def compute_f_cost_many(
     if n_workers <= 1 or len(missing) == 1:
         for sch in missing:
             memo[sch] = compute_f_cost(
-                task_name, list(sch), cost_mode=cost_mode, budget=budget, phase=phase
+                task_name,
+                list(sch),
+                cost_mode=cost_mode,
+                budget=budget,
+                phase=phase,
+                join_mode=mode,
             )
         return [memo[k] for k in keys]
 
@@ -205,12 +218,12 @@ def compute_f_cost_many(
         _F_COST_POOL_N = n_workers
 
     payloads = [
-        (task_name, sch, cost_mode, budget, phase) for sch in missing
+        (task_name, sch, cost_mode, budget, phase, mode) for sch in missing
     ]
     for sch, val in _F_COST_POOL.map(_f_cost_worker, payloads, chunksize=1):
         memo[sch] = val
         if cost_mode == "bts":
-            _BTS_MEMO[(task_name, sch, bgt, phase)] = val
+            _BTS_MEMO[(task_name, sch, bgt, phase, mode)] = val
     return [memo[k] for k in keys]
 
 
@@ -247,11 +260,18 @@ def compute_scheme_bts(
     *,
     budget: int | None = None,
     phase: str = "C",
+    join_mode: str | None = None,
 ) -> int:
     """最优 DualRail bootstrap 放置下的 CT 加权 bts（档位仅 0/1）。"""
     _require_poly_scheme(task_name, scheme)
     bgt = BTS_DEPTH_BUDGET if budget is None else int(budget)
-    return _scheme_bts_cached(task_name, tuple(int(x) for x in scheme), bgt, phase)
+    return _scheme_bts_cached(
+        task_name,
+        tuple(int(x) for x in scheme),
+        bgt,
+        phase,
+        join_mode=join_mode,
+    )
 
 
 def compute_f_cost(
@@ -261,11 +281,16 @@ def compute_f_cost(
     cost_mode: str = "bts",
     budget: int | None = None,
     phase: str = "C",
+    join_mode: str | None = None,
 ) -> int:
     """进化目标 ``f_cost``：``bts`` = DP 总次数；``depth`` = ceil(深度和 / 除数)。"""
     if cost_mode == "bts":
         return compute_scheme_bts(
-            task_name, scheme, budget=budget, phase=phase
+            task_name,
+            scheme,
+            budget=budget,
+            phase=phase,
+            join_mode=join_mode,
         )
     if cost_mode == "depth":
         return depth_sum_to_f_cost(int(compute_scheme_cost(task_name, scheme)))
@@ -299,7 +324,7 @@ def validate_scheme(scheme: list[int], task_name: str = "") -> None:
     for idx, level in enumerate(scheme):
         if level not in (0, 1, SCHEME_ORIGINAL):
             raise ValueError(
-                f"{task_name} 方案下标 {idx} 非法：{level}（仅允许 0/1/3）"
+                f"{task_name} 方案下标 {idx} 非法：{level}（仅允许 0/1/2）"
             )
 
 
@@ -321,7 +346,7 @@ def softmax_he_depth(task_name: str, layer_idx: int, level: int) -> int:
     iters_sq = [
         LAYER_ASOR_MAX_ITERS_SUM_SQ_BY_TASK[task_name][level_key][layer_idx]
     ]
-    n2 = log2_ceil(LAYER_EXP_DIV_BY_TASK[task_name][layer_idx])
+    n2 = log2_ceil(layer_exp_div(task_name, layer_idx, level_key))
     if n2 >= 2:
         iters_sq.append(
             LAYER_ASOR_MAX_ITERS_SUM_SQ2_BY_TASK[task_name][level_key][layer_idx]
